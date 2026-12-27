@@ -20,10 +20,11 @@ from liltts.speak import (
     read_speed_tags,
     split_sentences,
 )
-from liltts.text import MARK, UnreadableText, phonemize_with_focus
+from liltts.text import MARK, UnreadableText, phonemize, phonemize_with_focus
 
 ROOT = Path(__file__).resolve().parent
 CHECKPOINT_PATH = ROOT / "checkpoints" / "inference.pt"
+ACOUSTIC_PATH = ROOT / "checkpoints" / "acoustic" / "inference.pt"
 ONNX_PATH = ROOT / "model.onnx"
 META_PATH = ROOT / "model.json"
 
@@ -52,6 +53,13 @@ def load_torch():
     from liltts.checkpoint import load_checkpoint
 
     return load_checkpoint(str(CHECKPOINT_PATH), device="cpu")
+
+
+@lru_cache(maxsize=1)
+def load_acoustic():
+    from liltts.checkpoint import load_checkpoint
+
+    return load_checkpoint(str(ACOUSTIC_PATH), device="cpu")
 
 
 def has_focus(backend: str) -> bool:
@@ -192,6 +200,105 @@ def synthesize_ui(text: str, backend: str, voice: str, speed: float, pitch_shift
     return (sr, pcm16), status, ipa
 
 
+DUB_SAME, DUB_PHRASES = "Той самы тэкст (па-беларуску)", "Пераклад з іншай мовы (па фразах)"
+
+
+def phrase_report(result) -> str:
+    rows = ["| Фраза | Месца ў запісе, с | Гучыць, с | Тэмп | Вышыня, паўтоны | Размах | Гучнасць, дБ |", "|---|---|---|---|---|---|---|"]
+    for number, phrase in enumerate(result.phrases, 1):
+        rows.append(f"| {number} | {phrase.start:.2f}–{phrase.stop:.2f} | {phrase.spoken:.2f} | {phrase.tempo:.2f}× | "
+                    f"{phrase.register:+.1f} | {phrase.span:.2f}× | {phrase.loudness:+.1f} |")
+    report = "\n\n" + "\n".join(rows)
+    long = [str(number) for number, phrase in enumerate(result.phrases, 1) if phrase.crowded]
+    if long:
+        report += f"\n\n**Увага:** задоўгі пераклад, фраза {', '.join(long)}: голас паскораны. Скараціце тэкст."
+    if result.unsure:
+        report += "\n\n**Увага:** паўзы ў запісе не дзеляць яго адназначна на столькі фраз. Праверце час у табліцы."
+    return report
+
+
+def dub_ui(reference: str | None, text: str, voice: str, mode: str = DUB_SAME):
+    """Агучвае тэкст з прасодыяй запісу: пакадрава (той самы тэкст) або па фразах (пераклад)."""
+    from liltts.dub import dub, read_reference
+    from liltts.dub_phrases import dub_phrases, split_phrases
+    from liltts.network import TooManyFrames
+
+    if not reference:
+        return None, "Загрузіце запіс."
+    if not text or not text.strip():
+        return None, "Увядзіце тэкст."
+
+    t0 = time.perf_counter()
+    try:
+        norm_issue = needs_normalization(text)
+        pieces = split_phrases(text) if mode == DUB_PHRASES else [add_final_mark(text)]
+        spoken = [phonemize(piece) for piece in pieces]
+        model = load_acoustic()
+        sr = model.config.sampling_rate_hz
+        try:
+            samples = read_reference(reference, sr)
+        except Exception as err:
+            return None, f"Не ўдалося прачытаць запіс (паспрабуйце WAV, MP3 або FLAC): {err}"
+        vocoder = load_torch() if CHECKPOINT_PATH.exists() else None
+        if mode == DUB_PHRASES:
+            result = dub_phrases(model, spoken, voice, samples, vocoder)
+        else:
+            result = dub(model, spoken[0], voice, samples, vocoder)
+    except UnreadableText:
+        return None, "Няма чаго агучваць: патрэбны беларускі тэкст літарамі."
+    except TooManyFrames:
+        limit = model.config.frame_limit * model.config.frame_shift_samples // sr
+        if mode == DUB_PHRASES:
+            return None, f"Адна з фраз даўжэйшая за {limit} с. Падзяліце яе."
+        return None, f"Запіс занадта доўгі ({len(samples) / sr:.1f} с): можна да {limit} с. Абрэжце яго."
+    except Exception as err:
+        message = str(err)
+        if "no voice" in message or "is empty" in message:
+            message = "у запісе не знойдзены голас."
+        elif "phrases" in message and "pauses" in message:
+            found = message.rsplit(" ", 1)[-1]
+            message = f"у тэксце фраз: {len(spoken)}, а паўзы дзеляць запіс толькі на {found}. Аб'яднайце радкі тэксту."
+        elif "no phrases" in message:
+            message = "няма чаго агучваць."
+        elif "too short" in message:
+            message = "запіс занадта кароткі для гэтага тэксту."
+        elif "symbols in one utterance" in message:
+            message = "тэкст занадта доўгі для аднаго запісу."
+        return None, f"Памылка: {message}"
+
+    wav = limit_peak(result.samples, PEAK)
+    pcm16 = (np.clip(wav, -1.0, 1.0) * 32767.0).astype(np.int16)
+    status = f"Гатова: {len(wav) / sr:.2f} с, сінтэз за {time.perf_counter() - t0:.2f} с, {sr} Гц."
+    if mode == DUB_PHRASES:
+        status += phrase_report(result)
+    elif result.doubtful:
+        status += "\n\n**Увага:** тэкст дрэнна супадае з запісам. Праверце, ці сказана там менавіта гэта і ці няма шуму."
+    if norm_issue is not None:
+        reason, piece = norm_issue
+        status += f"\n\n**Увага:** знайдзена «{piece}» ({reason}) — лічбы, скароты і лацінку пішыце словамі."
+    return (sr, pcm16), status
+
+
+def build_dub_tab(voices: list[str]) -> None:
+    gr.Markdown(
+        "Загрузіце запіс: адзін дыктар, без музыкі.\n"
+        "- **Той самы тэкст:** дакладна тое, што сказана ў запісе, да 32 с. Голас паўторыць працягласці, мелодыю і гучнасць.\n"
+        "- **Пераклад:** кожная фраза запісу з новага радка. Голас возьме паўзы, даўжыню, вышыню, размах, гучнасць і канцы фраз."
+    )
+    dub_mode_in = gr.Radio(choices=[DUB_SAME, DUB_PHRASES], value=DUB_SAME, label="Рэжым")
+    reference_in = gr.Audio(label="Запіс", type="filepath", sources=["upload", "microphone"])
+    dub_text_in = gr.Textbox(
+        label="Тэкст",
+        placeholder="Тэкст запісу або пераклад, кожная фраза з новага радка (лічбы і скароты пішыце словамі)...",
+        lines=4,
+    )
+    dub_voice_in = gr.Radio(choices=voices, value=voices[0], label="Голас")
+    dub_btn = gr.Button("Агучыць з прасодыяй запісу", variant="primary")
+    dub_audio_out = gr.Audio(label="Вынік (24 кГц)", type="numpy", format="wav", autoplay=False, interactive=False)
+    dub_status_out = gr.Markdown("")
+    dub_btn.click(dub_ui, inputs=[reference_in, dub_text_in, dub_voice_in, dub_mode_in], outputs=[dub_audio_out, dub_status_out])
+
+
 def build_demo() -> gr.Blocks:
     backends = []
     if ONNX_PATH.exists() and META_PATH.exists():
@@ -210,48 +317,54 @@ def build_demo() -> gr.Blocks:
             "Лагічны націск: `Я *ўчора* купіла машыну` (калі мадэль яго ўмее)."
         )
 
-        text_in = gr.Textbox(
-            label="Тэкст",
-            placeholder="Увядзіце беларускі тэкст (лічбы і скароты пішыце словамі)...",
-            value="Добры дзень! Як вашы справы?",
-            lines=4,
-        )
+        with gr.Tabs():
+            with gr.Tab("Сінтэз"):
+                text_in = gr.Textbox(
+                    label="Тэкст",
+                    placeholder="Увядзіце беларускі тэкст (лічбы і скароты пішыце словамі)...",
+                    value="Добры дзень! Як вашы справы?",
+                    lines=4,
+                )
 
-        with gr.Row():
-            voice_in = gr.Radio(choices=voices, value=voices[0], label="Голас")
-            backend_in = gr.Dropdown(choices=backends, value=backends[0], label="Рухавік")
+                with gr.Row():
+                    voice_in = gr.Radio(choices=voices, value=voices[0], label="Голас")
+                    backend_in = gr.Dropdown(choices=backends, value=backends[0], label="Рухавік")
 
-        with gr.Row():
-            speed_in = gr.Slider(0.5, 2.0, value=1.0, step=0.05, label="Хуткасць")
-            pitch_shift_in = gr.Slider(
-                -0.35, 0.35, value=0.0, step=0.01,
-                label="Зрух тону (log)", info="0.0578 ≈ 1 паўтон",
-            )
-            pitch_range_in = gr.Slider(0.5, 1.8, value=1.0, step=0.05, label="Дыяпазон інтанацыі")
+                with gr.Row():
+                    speed_in = gr.Slider(0.5, 2.0, value=1.0, step=0.05, label="Хуткасць")
+                    pitch_shift_in = gr.Slider(
+                        -0.35, 0.35, value=0.0, step=0.01,
+                        label="Зрух тону (log)", info="0.0578 ≈ 1 паўтон",
+                    )
+                    pitch_range_in = gr.Slider(0.5, 1.8, value=1.0, step=0.05, label="Дыяпазон інтанацыі")
 
-        with gr.Row():
-            focus_strength_in = gr.Slider(0.0, 3.0, value=MARKED_FOCUS_STRENGTH, step=0.1,
-                                          label="Сіла лагічнага націску", info="Для слоў у *зорачках*")
-            auto_focus_in = gr.Checkbox(value=False, label="Аўтаматычны лагічны націск",
-                                        info="Без зорачак мадэль сама выбера слова ў сказе")
+                with gr.Row():
+                    focus_strength_in = gr.Slider(0.0, 3.0, value=MARKED_FOCUS_STRENGTH, step=0.1,
+                                                  label="Сіла лагічнага націску", info="Для слоў у *зорачках*")
+                    auto_focus_in = gr.Checkbox(value=False, label="Аўтаматычны лагічны націск",
+                                                info="Без зорачак мадэль сама выбера слова ў сказе")
 
-        btn = gr.Button("Агучыць", variant="primary")
-        audio_out = gr.Audio(label="Аўдыя (24 кГц)", type="numpy", format="wav", autoplay=False)
-        status_out = gr.Markdown("")
-        with gr.Accordion("Фанемы (IPA)", open=False):
-            ipa_out = gr.Textbox(show_label=False, lines=3, interactive=False)
+                btn = gr.Button("Агучыць", variant="primary")
+                audio_out = gr.Audio(label="Аўдыя (24 кГц)", type="numpy", format="wav", autoplay=False)
+                status_out = gr.Markdown("")
+                with gr.Accordion("Фанемы (IPA)", open=False):
+                    ipa_out = gr.Textbox(show_label=False, lines=3, interactive=False)
 
-        gr.Examples(
-            examples=EXAMPLES,
-            inputs=[text_in, voice_in],
-            label="Прыклады",
-        )
+                gr.Examples(
+                    examples=EXAMPLES,
+                    inputs=[text_in, voice_in],
+                    label="Прыклады",
+                )
 
-        inputs = [text_in, backend_in, voice_in, speed_in, pitch_shift_in, pitch_range_in,
-                  auto_focus_in, focus_strength_in]
-        outputs = [audio_out, status_out, ipa_out]
-        btn.click(synthesize_ui, inputs=inputs, outputs=outputs)
-        text_in.submit(synthesize_ui, inputs=inputs, outputs=outputs)
+                inputs = [text_in, backend_in, voice_in, speed_in, pitch_shift_in, pitch_range_in,
+                          auto_focus_in, focus_strength_in]
+                outputs = [audio_out, status_out, ipa_out]
+                btn.click(synthesize_ui, inputs=inputs, outputs=outputs)
+                text_in.submit(synthesize_ui, inputs=inputs, outputs=outputs)
+
+            if ACOUSTIC_PATH.exists():
+                with gr.Tab("Прасодыя з запісу"):
+                    build_dub_tab(voices)
 
     return demo
 

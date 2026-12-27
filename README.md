@@ -57,6 +57,32 @@ modal volume get small-be-tts-good /small_be_tts_good/model.onnx ./model.onnx
 modal volume get small-be-tts-good /small_be_tts_good/model.json ./model.json
 ```
 
+## Перанос прасодыі з запісу (`dub`)
+
+Чытае тэкст з працягласцямі, мелодыяй і гучнасцю рэферэнса, голасам мадэлі. Даўжыня выніку роўная даўжыні рэферэнса.
+
+```powershell
+$env:PYTHONPATH='src'; python -m liltts dub --checkpoint checkpoints/acoustic/inference.pt --vocoder checkpoints/inference.pt --reference in.wav --text "Тое, што сказана ў запісе." --voice FEMALE1 --output out.wav
+```
+
+- Тэкст павінен дакладна супадаць са сказаным: перанос пакадравы. Для перакладу з іншай мовы ёсць `--phrases` (ніжэй).
+- Рэферэнс: адзін дыктар, без музыкі, да 32 с. Кавалак выбіраецца праз `--start` і `--end` (у секундах). Гук з відэа спачатку трэба выняць, напрыклад праз `ffmpeg`.
+- Паўзы даўжэйшыя за 0,2 с ставяцца на межы слоў. Кароткія гукі без голасу ў паўзах (стук, удых) лічацца цішынёй.
+- Каманда папярэджвае, калі тэкст не падобны да сказанага. Напалову правільны тэкст яна заўважае не заўсёды, а пры моцным шуме можа папярэдзіць дарма.
+- `--pitch-span` мяняе размах мелодыі, `--pitch-offset` вышыню, `--loudness 0` пакідае гучнасць мадэлі. Без `--vocoder` гук ідзе наўпрост з source-filter.
+- Патрэбныя `librosa` і `scipy`. Flow-галава тут не ўдзельнічае: яна ігнаруе чужы F0. Код: [dub.py](src/liltts/dub.py).
+
+### Пераклад з іншай мовы (`--phrases`)
+
+```powershell
+$env:PYTHONPATH='src'; python -m liltts dub --phrases --checkpoint checkpoints/acoustic/inference.pt --vocoder checkpoints/inference.pt --reference english.wav --text-file translation.txt --voice FEMALE1 --output out.wav
+```
+
+- У файле кожная фраза запісу з новага радка. Запіс дзеліцца на столькі ж фраз па самых доўгіх паўзах (ад 0,13 с).
+- З кожнай фразы бяруцца месца і даўжыня, вышыня, размах тону, гучнасць і рух тону ў канцы. Мелодыя складоў застаецца ад мадэлі, лагічны націск не пераносіцца.
+- Тэмп мяняецца ў межах 0,8–1,25. Даўжэйшы пераклад заходзіць у паўзу пасля фразы, а калі і яе мала, паскараецца мацней, і каманда пра гэта піша.
+- Вышыня і гучнасць адносныя: фраза параўноўваецца з астатнімі, таму для адной фразы яны не мяняюцца. Код: [dub_phrases.py](src/liltts/dub_phrases.py).
+
 ## Лагічны націск (`*слова*`)
 
 Давучваецца з гатовай акустыкі (`runs/acoustic/last.pt`, крок 85 000). Старая мадэль не перазапісваецца: новыя прагоны ідуць у `runs/*-focus`, вынік — у `/small_be_tts_good/focus`.

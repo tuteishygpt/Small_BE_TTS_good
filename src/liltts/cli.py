@@ -1,4 +1,4 @@
-"""Command line: speak, the exports, subset-voices, the data tools (prepare, annotate, parameters, evaluate)
+"""Command line: speak, dub, the exports, subset-voices, the data tools (prepare, annotate, parameters, evaluate)
 and training (train, container)."""
 
 import argparse
@@ -47,6 +47,52 @@ def _speak(args, parser):
     count = len(utterances)
     print(f"{len(audio) / model.config.sampling_rate_hz:.2f} s, {count} utterance{'' if count == 1 else 's'}, "
           f"peak {peak:.4f}" + (f", scaled down to {PEAK}" if peak > PEAK else ""))
+    return 0
+
+
+def _dub(args, parser):
+    import soundfile
+    from .checkpoint import load_checkpoint
+    from .dub import dub, read_reference
+    from .dub_phrases import dub_phrases, split_phrases
+    from .speak import add_final_mark, limit_peak
+    from .text import phonemize
+
+    model = load_checkpoint(args.checkpoint, args.device)
+    voices = model.config.voice_names
+    voice = voices[0] if args.voice is None else args.voice
+    if voice not in voices:
+        parser.error(f"unknown voice {voice!r}; available: {', '.join(voices)}")
+    vocoder = load_checkpoint(args.vocoder, args.device) if args.vocoder else None
+    text = args.text if args.text is not None else Path(args.text_file).read_text(encoding="utf-8")
+    try:
+        spoken = [phonemize(phrase) for phrase in (split_phrases(text) if args.phrases else [add_final_mark(text)])]
+        rate = model.config.sampling_rate_hz
+        reference = read_reference(args.reference, rate, args.start, args.end)
+        if args.phrases:
+            result = dub_phrases(model, spoken, voice, reference, vocoder, args.pitch_offset, args.seed)
+        else:
+            result = dub(model, spoken[0], voice, reference, vocoder, pitch_shift=args.pitch_offset,
+                         pitch_range=args.pitch_span, loudness=args.loudness, seed=args.seed)
+    except ValueError as error:
+        print(f"{error}. No file was written.", file=sys.stderr)
+        return 1
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    soundfile.write(str(output), limit_peak(result.samples), rate, subtype="FLOAT")
+    for phonemes in spoken:
+        print(" ".join(phonemes.symbols))
+    print(f"{len(result.samples) / rate:.2f} s, voice {voice}")
+    if args.phrases:
+        for phrase in result.phrases:
+            print(f"{phrase.start:.2f}-{phrase.stop:.2f} s: spoken in {phrase.spoken:.2f} s, tempo {phrase.tempo:.2f}, "
+                  f"pitch {phrase.register:+.1f} st, span x{phrase.span:.2f}, loudness {phrase.loudness:+.1f} dB"
+                  + (", TOO LONG for its place" if phrase.crowded else ""))
+        if result.unsure:
+            print("Warning: the pauses of the reference do not clearly make so many phrases; check the times above.",
+                  file=sys.stderr)
+    elif result.doubtful:
+        print("Warning: the text fits the reference badly; check that it is exactly what is said there.", file=sys.stderr)
     return 0
 
 
@@ -221,6 +267,27 @@ def build_parser():
     speak.add_argument("--frontend", help=f"text front end; the only one is {FRONTEND_NAME}")
     speak.add_argument("--accept-other-frontend", action="store_true")
     speak.set_defaults(run=_speak, parser=speak)
+
+    dub = commands.add_parser("dub", help="read a text with the timing, melody and loudness of a recording of it")
+    dub.add_argument("--checkpoint", required=True, help="a source-filter checkpoint (checkpoints/acoustic/inference.pt)")
+    dub.add_argument("--vocoder", help="a neural checkpoint whose wave stage renders the result (checkpoints/inference.pt)")
+    dub.add_argument("--reference", required=True, help="sound file with the same words, one speaker, without music")
+    source = dub.add_mutually_exclusive_group(required=True)
+    source.add_argument("--text", help="exactly what is said in the reference (with --phrases: its translation)")
+    source.add_argument("--text-file", help="a UTF-8 text file")
+    dub.add_argument("--phrases", action="store_true",
+                     help="the text is a translation: a line for every phrase of the reference, divided by its pauses "
+                          "(--pitch-span and --loudness are not used)")
+    dub.add_argument("--output", required=True, help="sound file, as long as the stretch of the reference")
+    dub.add_argument("--start", type=float, default=0.0, help="seconds; where the stretch of the reference begins")
+    dub.add_argument("--end", type=float, help="seconds; where it ends (default: the end of the file)")
+    dub.add_argument("--voice", help="default: the first voice of the checkpoint")
+    dub.add_argument("--pitch-offset", type=float, default=0.0, help="in natural-log units, 0.0578 per semitone")
+    dub.add_argument("--pitch-span", type=float, default=1.0, help="1 keeps the melody of the reference as it is")
+    dub.add_argument("--loudness", type=float, default=1.0, help="0: the model's own loudness, 1: the reference's")
+    dub.add_argument("--seed", type=int, default=0)
+    dub.add_argument("--device", default="cpu")
+    dub.set_defaults(run=_dub, parser=dub)
 
     onnx = commands.add_parser("export-onnx", help="write the graph of one utterance and its metadata")
     onnx.add_argument("--checkpoint", required=True)
