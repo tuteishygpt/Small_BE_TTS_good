@@ -9,12 +9,13 @@ from .network import SPEED_RANGE, TooManyFrames
 from .text import MARK, UnreadableText, Phonemes, phonemize, phonemize_with_focus
 
 PEAK = 0.99
+MARKED_FOCUS_STRENGTH = 1.0     # of *word* markup, unless the caller says otherwise
 BROWSER_MARGIN = 12     # the browser client keeps this many symbols below the limit; both must cut alike
 
 _SPACE = r"[\s﻿]"
 _CAPITAL = "A-ZА-ЯЁІЎ"
 _CLOSERS = ".!?…"
-_BOUNDARY = re.compile(rf"""(?:(?<=[{_CLOSERS}])|(?<=[{_CLOSERS}]["')\]]))[ ](?=["'(\[]?[{_CAPITAL}0-9])""")
+_BOUNDARY = re.compile(rf"""(?:(?<=[{_CLOSERS}])|(?<=[{_CLOSERS}]["')\]])|(?<=[{_CLOSERS}]\*))[ ](?=["'(\[]?\*?[{_CAPITAL}0-9])""")
 _ABBREVIATIONS = ("праф", "акад", "дац", "вул", "прасп", "ім", "напр", "гл", "св", "г", "ст", "млн", "млрд",
                   "dr", "mr", "mrs", "prof", "e.g", "a.m", "p.m")
 # A full stop after an abbreviation or an initial does not end a sentence.
@@ -114,7 +115,7 @@ def synthesize_text(model, text, voice, auto_stress=None, focus=None, focus_stre
     if len(phonemes) > model.config.symbol_limit:
         raise ValueError(f"{len(phonemes)} symbols in one utterance, the limit is {model.config.symbol_limit}")
     eff_focus = (parsed_focus if model.has_focus else None) if focus is None else focus
-    eff_fs = (1.5 if parsed_focus is not None else 1.0) if focus_strength is None else float(focus_strength)
+    eff_fs = (MARKED_FOCUS_STRENGTH if parsed_focus is not None else 1.0) if focus_strength is None else float(focus_strength)
     return synthesize(model, phonemes, voice, focus=eff_focus, focus_strength=eff_fs, **controls) + (phonemes,)
 
 
@@ -218,13 +219,15 @@ def read_speed_tags(text):
     return "".join(plain), changes
 
 
-def speak(model, text, voice, peak=PEAK, auto_stress=None, seed=0, speed=1.0, focus_strength=None, **controls):
+def speak(model, text, voice, peak=PEAK, auto_stress=None, seed=0, speed=1.0, focus_strength=None,
+          auto_focus=True, **controls):
     """Text of any length -> (float32 samples, the list of Phonemes spoken).
 
     ``peak=None`` returns the audio as the model made it. ``controls`` are those of ``synthesize``.
     The text may carry speed tags, ``[speed=0.8]slower words[/speed]`` (a tag's factor multiplies
     ``speed`` for the words it encloses, across sentence ends too) and ``*word*`` logical-stress
-    markers (when the model has a focus stage).
+    markers (when the model has a focus stage). A piece without markers gets its focus words from
+    the model, or none with ``auto_focus=False``.
     """
     cap = model.config.symbol_limit - BROWSER_MARGIN
     waves, spoken = [], []
@@ -256,7 +259,9 @@ def speak(model, text, voice, peak=PEAK, auto_stress=None, seed=0, speed=1.0, fo
                     rate.extend([min(max(speed * factor, SPEED_RANGE[0]), SPEED_RANGE[1])] * (stop - start))
             try:
                 eff_focus = parsed_focus if (model.has_focus and "focus" not in controls) else controls.get("focus")
-                eff_fs = (1.5 if parsed_focus is not None else 1.0) if focus_strength is None else float(focus_strength)
+                eff_fs = (MARKED_FOCUS_STRENGTH if parsed_focus is not None else 1.0) if focus_strength is None else float(focus_strength)
+                if eff_focus is None and model.has_focus and not auto_focus:
+                    eff_focus = [0] * len(phonemes)
                 call_controls = {k: v for k, v in controls.items() if k != "focus"}
                 wave, _ = synthesize(model, phonemes, voice, seed=seed + len(spoken), speed=rate,
                                      focus=eff_focus, focus_strength=eff_fs, **call_controls)

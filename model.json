@@ -115,7 +115,7 @@
  ],
  "max_tokens": 512,
  "max_frames": 3000,
- "step": 85000,
+ "step": 105000,
  "frontend": "belg2p",
  "frontend_fingerprint": "91df4f79d18360a54f39e906d9340a06f00b0444e5e56e788b87caeb2bcf4e52",
  "inputs": [
@@ -124,7 +124,9 @@
   "voice",
   "speed",
   "pitch_shift",
-  "pitch_range"
+  "pitch_range",
+  "focus",
+  "focus_strength"
  ],
  "outputs": [
   "audio",

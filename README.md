@@ -57,6 +57,48 @@ modal volume get small-be-tts-good /small_be_tts_good/model.onnx ./model.onnx
 modal volume get small-be-tts-good /small_be_tts_good/model.json ./model.json
 ```
 
+## Лагічны націск (`*слова*`)
+
+Давучваецца з гатовай акустыкі (`runs/acoustic/last.pt`, крок 85 000). Старая мадэль не перазапісваецца: новыя прагоны ідуць у `runs/*-focus`, вынік — у `/small_be_tts_good/focus`.
+
+Пазнакі ляжаць у [data/focus/focus.json](data/focus/focus.json) (`build_focus_labels.py --method prominence`) і адпраўляюцца на Modal з гэтага камп'ютара. Канфігурацыя: [config_be_focus.json](config_be_focus.json).
+
+```powershell
+$env:MODAL_TRAIN_GPU='L40S'
+
+# 0. Неабавязкова: кароткі замер A10, L40S і H100 (па 400 крокаў, на Volume нічога не піша)
+modal run train_modal.py --stage focus_bench
+
+# 1. Акустыка 85k -> 105k
+modal run --detach train_modal.py --stage focus_acoustic
+
+# 2. Праверка на слых і ў лічбах, да платы за астатнія этапы
+modal run train_modal.py --stage focus_samples
+modal volume get small-be-tts-good /small_be_tts_good/focus/samples_acoustic ./samples/focus
+
+# 3. Генератар і экспарт, калі вынік задавальняе
+modal run --detach train_modal.py --stage focus_head      # спачатку толькі галава: праверце pitch_following і гук
+modal run --detach train_modal.py --stage focus_flow      # для гатовай мадэлі не спатрэбіўся
+modal run train_modal.py --stage focus_export             # патрабуе вынік focus_flow
+
+# Неабавязкова: давучыць і вакодар, потым экспартаваць з ім
+modal run --detach train_modal.py --stage focus_gan
+modal run train_modal.py --stage focus_export --focus-vocoder vocoder_gan-focus
+
+modal volume get small-be-tts-good /small_be_tts_good/focus/model.onnx ./model.onnx
+modal volume get small-be-tts-good /small_be_tts_good/focus/model.json ./model.json
+```
+
+`focus_samples` ([focus_check.py](scripts/focus_check.py)) агучвае адны і тыя ж сказы з націскам на кожным слове па чарзе і паказвае, наколькі яно вышэйшае, гучнейшае і даўжэйшае, чым без націску. Каля нуля — мадэль пазнакі ігнаруе.
+
+Галава і flow вучацца на копіях са змененым тонам ([bent_pitch.py](scripts/bent_pitch.py), `--head-prosody bent`): ранейшая галава ігнаравала зададзены тон, і націск губляўся ў канчатковым гуку. У логу ёсць `pitch_following`: 1 — галава цалкам слухае тон, 0 — ігнаруе (у ранейшай каля 0,07).
+
+**Гатовая мадэль** ўжо стаіць у праекце: `model.onnx`, `model.json` і `checkpoints/inference.pt`. Ранейшая, без націску, ляжыць у `backup_before_focus/`; яна ж засталася на Volume, таму каманда `modal volume get …/model.onnx` вышэй верне старую мадэль. Складаецца з акустыкі `acoustic-focus`, галавы `head-focus` і ранейшых flow і вакодара: давучваць іх не спатрэбілася.
+
+Слова ў зорачках падымае правіла `emphasise` у [network.py](src/liltts/network.py): ад 1,2 да 5 паўтонаў, роўна колькі трэба, каб яно вылучалася. Звычайная сіла 1,0, межы 0–3. Сказы без зорачак правіла не мяняе.
+
+У ONNX дадаюцца ўваходы `focus` `[1, tokens]` (1 — сімвалы вылучанага слова, 0 — астатнія, -1 усюды — мадэль выбірае сама) і `focus_strength` `[1]`. У `liltts speak` ёсць `--focus-strength` і `--no-auto-focus`.
+
 ## Лічбы, скароты і абрэвіятуры
 
 Фанемізатар чытае толькі словы. Тэксты накшталт «15 чалавек», «5 руб.», «ЗША» этап `prepare` прапускае і запісвае з прычынай у `needs_normalization.jsonl` на Volume. Праверка (`needs_normalization`) перанесена з BelVoice на Rust.
@@ -66,5 +108,5 @@ modal volume get small-be-tts-good /small_be_tts_good/model.json ./model.json
 ## Лакальнае тэставанне
 
 ```powershell
-python -m pytest tests/test_belarusian.py -v
+python -m pytest tests/test_belarusian.py tests/test_focus_labels.py tests/test_focus_training.py -v
 ```

@@ -38,6 +38,18 @@ Usage:
     modal run --detach train_modal.py --stage finetune_gen --gan-steps 15000
     modal run train_modal.py --stage export
 
+    # Logical stress (*word*), continued from the finished model of runs/acoustic. Nothing of that model is
+    # overwritten: runs go to runs/*-focus, results to /small_be_tts_good/focus. Listen after focus_samples
+    # before paying for the generator stages.
+    # focus_head and focus_flow start from the released parts and train on bent pitch (scripts/bent_pitch.py)
+    modal run train_modal.py --stage focus_bench        # optional: A10, L40S and H100, about 400 steps each
+    modal run --detach train_modal.py --stage focus_acoustic
+    modal run train_modal.py --stage focus_samples
+    modal run --detach train_modal.py --stage focus_head
+    modal run --detach train_modal.py --stage focus_flow
+    modal run --detach train_modal.py --stage focus_gan
+    modal run train_modal.py --stage focus_export
+
     modal volume get small-be-tts-good /small_be_tts_good/model.onnx ./model.onnx
     modal volume get small-be-tts-good /small_be_tts_good/model.json ./model.json
 """
@@ -74,12 +86,26 @@ FEATURES_TAR = VOL_WORK / "features.tar"
 
 REPO_ROOT = Path(__file__).resolve().parent
 REMOTE_CONFIG_PATH = PurePosixPath("/opt/liltts-be/config_be.json")
+FOCUS_CONFIG_PATH = PurePosixPath("/opt/liltts-be/config_be_focus.json")
 
 # Texts with numbers, abbreviations or acronyms ("15", "руб.", "ЗША") are skipped by `prepare` and listed in
 # needs_normalization.jsonl on the volume. True: Gemini writes them out in words instead.
 # THIS SENDS THESE TEXTS TO GOOGLE. It needs the key first:
 #     modal secret create gemini-api-key GEMINI_API_KEY=...
 NORMALIZE_WITH_GEMINI = False
+
+# Logical stress: labels made by scripts/build_focus_labels.py --method prominence, sent from this computer.
+FOCUS_LABELS = REPO_ROOT / "data" / "focus" / "focus.json"
+FOCUS_SUFFIX = "-focus"
+FOCUS_OUTPUT = "focus"
+
+# GPU benchmark (--stage focus_bench). Dollars per hour; the cards as shown by Modal on 2026-12-27,
+# processor and memory from third-party price lists. Measured peak: 20.4 GiB, hence 32 for train_acoustic.
+GPU_PRICES = {"A10": 0.99, "L40S": 1.99, "H100": 4.29}
+CPU_CORE_PRICE, MEMORY_GIB_PRICE = 0.0473, 0.008
+BENCH_CPU, BENCH_MEMORY = 8, 65536
+BENCH_START = 85000         # the step of runs/acoustic/last.pt
+BENCH_SETTLE = 100          # first steps that are not counted
 
 VOCODER_KIND = "384x8"
 VOCODER_INIT_PRETRAINED = False
@@ -139,7 +165,7 @@ image = (
         REPO_ROOT,
         "/opt/liltts-be",
         copy=True,
-        ignore=[".git", "__pycache__", "*.pyc", ".pytest_cache", "runs", "onnx", "samples", "belg2p_cache.jsonl", "wheels", "rust/target", "target", "train_modal.py"],
+        ignore=[".git", "__pycache__", "*.pyc", ".pytest_cache", "runs", "onnx", "samples", "belg2p_cache.jsonl", "wheels", "data", "rust/target", "target", "train_modal.py"],
     )
     .run_commands(
         "pip install /opt/liltts-be/rust",
@@ -277,6 +303,36 @@ def _write_local_config(dst: Path) -> dict:
     tmp.write_text(json.dumps(cfg_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, dst)
     return cfg_data
+
+
+def _focus_labels_path(acoustic_run: str) -> Path:
+    """The labels an acoustic run was trained with. They lie outside the run: its folder must start empty."""
+    return VOL_WORK / "focus_labels" / f"{acoustic_run}.json"
+
+
+def _keep_focus_labels(acoustic_run: str, labels: bytes) -> None:
+    """Store the labels of a new run; a run that has labels already must go on with the same ones."""
+    if not isinstance(json.loads(labels), dict):
+        raise ValueError("the focus labels must be a JSON object keyed by row id")
+    path = _focus_labels_path(acoustic_run)
+    if path.exists() and path.read_bytes() != labels:
+        if (VOL_WORK / "runs" / acoustic_run / "last.pt").exists():
+            raise ValueError(f"run {acoustic_run!r} was started with other focus labels; choose another run name")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_bytes(labels)
+    os.replace(tmp, path)
+
+
+def _place_focus_labels(acoustic_run: str) -> Path | None:
+    """Put the labels where the generator scripts look for them, or make sure that none lie there."""
+    target, source = LOCAL_WORK / "focus.json", _focus_labels_path(acoustic_run)
+    if source.exists():
+        _atomic_copy_file(source, target)
+        print(f"Focus labels of {acoustic_run} -> {target}", flush=True)
+        return target
+    target.unlink(missing_ok=True)
+    return None
 
 
 def _rewrite_annotation_roots(ann_dir: Path, feat_dir: Path) -> None:
@@ -863,11 +919,51 @@ def annotate(force: bool = False, source_revision: str = "kirori-female1-v1") ->
     print("annotate completed and committed to small-be-tts-good volume.", flush=True)
 
 
+def _acoustic_command(
+    cfg_path: Path,
+    ann_dir: Path,
+    output: Path,
+    steps: int,
+    frames_per_batch: int = 20000,
+    batch_rows_limit: int = 64,
+    learning_rate: float = 4e-4,
+    rate_half_life: int = 30000,
+    female_oversample: int = 2,
+    checkpoint_every: int = 5000,
+    milestone_every: int = 20000,
+    time_limit: int = 82800,
+) -> list[str]:
+    """The training command that the real run and the GPU benchmark share."""
+    command = [
+        "python", "-u", "-m", "liltts", "train",
+        "--train", str(ann_dir / "train.jsonl"),
+        "--validation", str(ann_dir / "validation.jsonl"),
+        "--config", str(cfg_path),
+        "--output", str(output),
+        "--frames-per-batch", str(frames_per_batch),
+        "--batch-rows-limit", str(batch_rows_limit),
+        "--learning-rate", str(learning_rate),
+        "--rate-half-life", str(rate_half_life),
+        "--steps", str(steps),
+        "--checkpoint-every", str(checkpoint_every),
+        "--milestone-every", str(milestone_every),
+        "--report-every", "50",
+        "--time-limit", str(time_limit),
+        "--max-parameters", "6000000",
+        "--bf16",
+        "--lazy-checks",
+        "--seed", "42",
+    ]
+    if female_oversample > 1:
+        command += ["--oversample", json.dumps({"female1_": female_oversample})]
+    return command
+
+
 @app.function(
     image=image,
     gpu=TRAIN_GPU,
     cpu=8,
-    memory=65536,
+    memory=32768,
     volumes={VOL_MOUNT.as_posix(): vol},
     timeout=86400,
 )
@@ -882,9 +978,19 @@ def train_acoustic(
     milestone_every: int = 20000,
     time_limit: int = 82800,
     run_name: str = "acoustic",
+    start_from_run: str = "",
+    focus_labels: bytes | None = None,
 ) -> None:
-    """Train Looped Transformer v2 acoustic model (source-filter stage + critics)."""
+    """Train Looped Transformer v2 acoustic model (source-filter stage + critics).
+
+    ``focus_labels`` (the bytes of focus.json) adds the focus stage; ``start_from_run`` continues the
+    finished weights of another run in a new one.
+    """
     LOCAL_WORK.mkdir(parents=True, exist_ok=True)
+    if start_from_run == run_name:
+        raise ValueError("a run cannot start from itself")
+    if focus_labels is not None:
+        _keep_focus_labels(run_name, focus_labels)
     for sub in ("config_be.json", "belg2p_cache.jsonl", "annotations"):
         _copy_if_exists(VOL_WORK / sub, LOCAL_WORK / sub, sub)
     feat_dir = _restore_features_tar(FEATURES_TAR, LOCAL_WORK)
@@ -892,40 +998,33 @@ def train_acoustic(
     cfg_path = LOCAL_WORK / "config_be.json"
     ann_dir = LOCAL_WORK / "annotations"
     _rewrite_annotation_roots(ann_dir, feat_dir)
+    focus_path = _place_focus_labels(run_name)
+    if focus_path is not None:
+        cfg_path = LOCAL_WORK / "config_be_focus.json"
+        shutil.copy2(FOCUS_CONFIG_PATH.as_posix(), cfg_path)
 
     local_run = LOCAL_WORK / "runs" / run_name
     vol_run = VOL_WORK / "runs" / run_name
-    _copy_if_exists(vol_run, local_run, run_name)
+    if (vol_run / "last.pt").exists():      # without a checkpoint there is nothing to go on with
+        _copy_if_exists(vol_run, local_run, run_name)
     local_run.mkdir(parents=True, exist_ok=True)
     vol_run.mkdir(parents=True, exist_ok=True)
 
-    cmd = [
-        "python", "-u", "-m", "liltts", "train",
-        "--train", str(ann_dir / "train.jsonl"),
-        "--validation", str(ann_dir / "validation.jsonl"),
-        "--config", str(cfg_path),
-        "--output", str(local_run),
-        "--frames-per-batch", str(frames_per_batch),
-        "--batch-rows-limit", str(batch_rows_limit),
-        "--learning-rate", str(learning_rate),
-        "--rate-half-life", str(rate_half_life),
-        "--steps", str(steps),
-        "--checkpoint-every", str(checkpoint_every),
-        "--milestone-every", str(milestone_every),
-        "--report-every", "50",
-        "--time-limit", str(time_limit),
-        "--max-parameters", "6000000",
-        "--bf16",
-        "--lazy-checks",
-        "--lazy-read",
-        "--seed", "42",
-    ]
-    if female_oversample > 1:
-        cmd += ["--oversample", json.dumps({"female1_": female_oversample})]
+    cmd = _acoustic_command(
+        cfg_path, ann_dir, local_run, steps, frames_per_batch, batch_rows_limit, learning_rate, rate_half_life,
+        female_oversample, checkpoint_every, milestone_every, time_limit,
+    ) + ["--lazy-read"]
     last_ckpt = local_run / "last.pt"
     if last_ckpt.exists():
         cmd += ["--resume", str(last_ckpt)]
         print(f"Resuming acoustic training from {last_ckpt}", flush=True)
+    elif start_from_run:
+        origin = LOCAL_WORK / "start_from.pt"
+        _atomic_copy_file(VOL_WORK / "runs" / start_from_run / "last.pt", origin)
+        cmd += ["--start-from", str(origin)]
+        print(f"New run {run_name} from the weights of {start_from_run}", flush=True)
+    if focus_path is not None:
+        cmd += ["--focus", str(focus_path)]
 
     env = _base_env(LOCAL_WORK / "belg2p_cache.jsonl")
     with _BackgroundAtomicSync(local_run, vol_run, interval=300.0):
@@ -1000,6 +1099,8 @@ def train_head(
     acoustic_run: str = "acoustic",
     vocoder_run: str = "vocoder-384x8",
     run_name: str = "head",
+    head_prosody: str = "own",
+    init_run: str = "",
 ) -> None:
     """Train coarse L1 MelStage (256x4) on frozen acoustic states."""
     LOCAL_WORK.mkdir(parents=True, exist_ok=True)
@@ -1007,6 +1108,7 @@ def train_head(
         _copy_if_exists(VOL_WORK / sub, LOCAL_WORK / sub, sub)
     feat_dir = _restore_features_tar(FEATURES_TAR, LOCAL_WORK)
     _rewrite_annotation_roots(LOCAL_WORK / "annotations", feat_dir)
+    _place_focus_labels(acoustic_run)
 
     ckpt = LOCAL_WORK / "runs" / acoustic_run / "inference.pt"
     _copy_if_exists(VOL_WORK / "runs" / acoustic_run / "inference.pt", ckpt)
@@ -1025,7 +1127,7 @@ def train_head(
         str(ckpt), str(LOCAL_WORK), str(local_run),
         "--head", "256x4",
         "--vocoder", str(voc_local),
-        "--head-prosody", "own",
+        "--head-prosody", head_prosody,
         "--batch-frames", "18000",
         "--max-batch", "64",
         "--eval-limit", "128",
@@ -1035,6 +1137,13 @@ def train_head(
         "--workers", "8",
         "--seed", "42",
     ]
+    if init_run:
+        start = VOL_WORK / "runs" / init_run / "head.pt"
+        if not start.exists():
+            raise FileNotFoundError(f"no head to start from: {start}")
+        init_path = LOCAL_WORK / "init_head.pt"
+        _atomic_copy_file(start, init_path)
+        cmd += ["--init", str(init_path)]
     env = _base_env(LOCAL_WORK / "belg2p_cache.jsonl")
     with _BackgroundAtomicSync(local_run, vol_run, interval=300.0):
         subprocess.run(cmd, env=env, check=True)
@@ -1054,6 +1163,8 @@ def train_flow(
     acoustic_run: str = "acoustic",
     head_run: str = "head",
     run_name: str = "flow",
+    head_prosody: str = "own",
+    init_run: str = "",
 ) -> None:
     """Train compact ~2.58M SmallFlowDecoder on frozen acoustic model + L1 mu hint."""
     LOCAL_WORK.mkdir(parents=True, exist_ok=True)
@@ -1061,6 +1172,7 @@ def train_flow(
         _copy_if_exists(VOL_WORK / sub, LOCAL_WORK / sub, sub)
     feat_dir = _restore_features_tar(FEATURES_TAR, LOCAL_WORK)
     _rewrite_annotation_roots(LOCAL_WORK / "annotations", feat_dir)
+    _place_focus_labels(acoustic_run)
 
     ckpt = LOCAL_WORK / "runs" / acoustic_run / "inference.pt"
     _copy_if_exists(VOL_WORK / "runs" / acoustic_run / "inference.pt", ckpt)
@@ -1076,7 +1188,7 @@ def train_flow(
         str(ckpt), str(LOCAL_WORK), str(local_run),
         "--mu", str(mu_path),
         "--small",
-        "--head-prosody", "own",
+        "--head-prosody", head_prosody,
         "--batch-frames", "18000",
         "--max-batch", "64",
         "--eval-limit", "128",
@@ -1086,6 +1198,13 @@ def train_flow(
         "--workers", "8",
         "--seed", "42",
     ]
+    if init_run:
+        start = VOL_WORK / "runs" / init_run / "flow.pt"
+        if not start.exists():
+            raise FileNotFoundError(f"no flow to start from: {start}")
+        init_path = LOCAL_WORK / "init_flow.pt"
+        _atomic_copy_file(start, init_path)
+        cmd += ["--init", str(init_path)]
     env = _base_env(LOCAL_WORK / "belg2p_cache.jsonl")
     with _BackgroundAtomicSync(local_run, vol_run, interval=300.0):
         subprocess.run(cmd, env=env, check=True)
@@ -1107,6 +1226,7 @@ def finetune_gen(
     flow_run: str = "flow",
     vocoder_run: str = "vocoder-384x8",
     run_name: str = "vocoder_gan",
+    head_prosody: str = "own",
 ) -> None:
     """Fine-tune Vocos 384x8 GAN on frozen SmallFlowDecoder log-mel predictions (--mrd 0.5)."""
     LOCAL_WORK.mkdir(parents=True, exist_ok=True)
@@ -1114,6 +1234,7 @@ def finetune_gen(
         _copy_if_exists(VOL_WORK / sub, LOCAL_WORK / sub, sub)
     feat_dir = _restore_features_tar(FEATURES_TAR, LOCAL_WORK)
     _rewrite_annotation_roots(LOCAL_WORK / "annotations", feat_dir)
+    _place_focus_labels(acoustic_run)
 
     ckpt = LOCAL_WORK / "runs" / acoustic_run / "inference.pt"
     _copy_if_exists(VOL_WORK / "runs" / acoustic_run / "inference.pt", ckpt)
@@ -1143,7 +1264,7 @@ def finetune_gen(
         "--vocoder", vocoder_kind,
         "--vocoder-init", str(voc_local),
         "--critics", str(critics_local),
-        "--head-prosody", "own",
+        "--head-prosody", head_prosody,
         "--batch-frames", "12000",
         "--max-batch", "32",
         "--eval-limit", "128",
@@ -1177,6 +1298,7 @@ def export(
     flow_run: str = "flow",
     gan_run: str = "vocoder_gan",
     neural: bool = True,
+    output: str = "",
 ) -> None:
     """Attach SmallFlow + Vocos 384x8 GAN, synthesize Belarusian samples, and export ONNX."""
     LOCAL_WORK.mkdir(parents=True, exist_ok=True)
@@ -1184,7 +1306,9 @@ def export(
     env = _base_env(LOCAL_WORK / "belg2p_cache.jsonl")
 
     ac_ckpt = VOL_WORK / "runs" / acoustic_run / "inference.pt"
-    final_ckpt = VOL_WORK / "inference.pt"
+    out_dir = VOL_WORK / output if output else VOL_WORK
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final_ckpt = out_dir / "inference.pt"
     if neural:
         flow_pt = VOL_WORK / "runs" / flow_run / "flow.pt"
         voc_pt = VOL_WORK / "runs" / gan_run / "vocoder.pt"
@@ -1202,7 +1326,7 @@ def export(
     else:
         _atomic_copy_file(ac_ckpt, final_ckpt)
 
-    samples_dir = VOL_WORK / "samples"
+    samples_dir = out_dir / "samples"
     samples_dir.mkdir(parents=True, exist_ok=True)
     test_text = "Добры дзень! У нашым жыцці важна берагчы роднае слова, насенне дабра і ціхую радасць."
     voices = _load_config()["voice_names"]
@@ -1219,7 +1343,7 @@ def export(
             check=True,
         )
 
-    onnx_out = VOL_WORK / "model.onnx"
+    onnx_out = out_dir / "model.onnx"
     subprocess.run(
         [
             "python", "-m", "liltts", "export-onnx",
@@ -1233,6 +1357,140 @@ def export(
     vol.commit()
 
 
+@app.function(
+    image=image,
+    cpu=4,
+    memory=8192,
+    volumes={VOL_MOUNT.as_posix(): vol},
+    timeout=3600,
+)
+def focus_samples(acoustic_run: str = "acoustic" + FOCUS_SUFFIX, output: str = FOCUS_OUTPUT) -> None:
+    """The same sentences with the logical stress on different words, and how far each word rises."""
+    out_dir = VOL_WORK / output / "samples_acoustic"
+    subprocess.run(
+        [
+            "python", "-u", "/opt/liltts-be/scripts/focus_check.py",
+            str(VOL_WORK / "runs" / acoustic_run / "inference.pt"), str(out_dir),
+        ],
+        env=_base_env(LOCAL_WORK / "belg2p_cache.jsonl"),
+        check=True,
+    )
+    vol.commit()
+
+
+def _watch_gpu(stop: threading.Event, samples: list, metrics: Path) -> None:
+    """(records the training has written, utilisation in %, memory in MiB) once a second."""
+    while not stop.wait(1.0):
+        found = subprocess.run(
+            ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True,
+        )
+        if found.returncode == 0:
+            load, used = found.stdout.strip().splitlines()[0].split(",")
+            written = metrics.read_bytes().count(b"\n") if metrics.exists() else 0
+            samples.append((written, float(load), float(used)))
+
+
+def _bench_result(gpu: str, records: list[dict], samples: list, run_steps: int) -> dict:
+    """Speed and price of the steady part: the first ``BENCH_SETTLE`` steps are left out."""
+    import statistics
+
+    settling = sum(r["step"] <= BENCH_START + BENCH_SETTLE for r in records)
+    steady = records[settling:]
+    speed = statistics.median(r["steps_per_second"] for r in steady)
+    # The last record is written after a validation and a checkpoint, which are not training steps.
+    busy = [load for written, load, _ in samples if settling <= written < len(records) - 1]
+    hourly = GPU_PRICES[gpu] + BENCH_CPU * CPU_CORE_PRICE + BENCH_MEMORY / 1024 * MEMORY_GIB_PRICE
+    hours = run_steps / speed / 3600
+    return {"gpu": gpu, "ok": True, "steps_per_second": round(speed, 2),
+            "gpu_utilisation_percent": round(statistics.mean(busy), 1) if busy else None,
+            "gpu_memory_peak_gib": round(max((used for _, _, used in samples), default=0) / 1024, 1),
+            "hours": round(hours, 2), "dollars": round(hours * hourly, 2)}
+
+
+def _bench(gpu: str, focus_labels: bytes, steps: int, run_steps: int) -> dict:
+    """Some hundred steps of the focus training on this card. Nothing is written to the volume."""
+    import resource
+
+    work = LOCAL_WORK / "bench"
+    output = work / "run"
+    work.mkdir(parents=True, exist_ok=True)
+    _copy_if_exists(VOL_WORK / "annotations", LOCAL_WORK / "annotations", "annotations")
+    feat_dir = _restore_features_tar(FEATURES_TAR, LOCAL_WORK)
+    _rewrite_annotation_roots(LOCAL_WORK / "annotations", feat_dir)
+    (work / "focus.json").write_bytes(focus_labels)
+    _atomic_copy_file(VOL_WORK / "runs" / "acoustic" / "last.pt", work / "start_from.pt")
+    # Without --lazy-read: all recordings are in memory before the first step, as in the long run after one epoch.
+    command = _acoustic_command(
+        Path(FOCUS_CONFIG_PATH.as_posix()), LOCAL_WORK / "annotations", output, BENCH_START + steps, learning_rate=1e-3,
+        checkpoint_every=10**9, milestone_every=10**9, time_limit=900,
+    ) + ["--start-from", str(work / "start_from.pt"), "--focus", str(work / "focus.json")]
+    command[command.index("--report-every") + 1] = "25"
+
+    samples: list = []
+    stop = threading.Event()
+    watcher = threading.Thread(target=_watch_gpu, args=(stop, samples, output / "metrics.jsonl"), daemon=True)
+    log = work / "log.txt"
+    watcher.start()
+    try:
+        with open(log, "w", encoding="utf-8") as sink:
+            code = subprocess.run(command, env=_base_env(LOCAL_WORK / "belg2p_cache.jsonl"), stdout=sink,
+                                  stderr=subprocess.STDOUT, timeout=1500).returncode
+    except subprocess.TimeoutExpired:
+        code = -1
+    finally:
+        stop.set()
+        watcher.join()
+    text = log.read_text(encoding="utf-8", errors="replace")
+    if code != 0:
+        print(text[-3000:], flush=True)
+        reason = "out of GPU memory" if "out of memory" in text.lower() else f"training ended with code {code}"
+        return {"gpu": gpu, "ok": False, "reason": reason,
+                "gpu_memory_peak_gib": round(max((used for _, _, used in samples), default=0) / 1024, 1)}
+    records = [json.loads(line) for line in (output / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+               if line.strip()]
+    result = _bench_result(gpu, records, samples, run_steps)
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    result["memory_peak_gib"] = round(usage.ru_maxrss / 1024**2, 1)      # of the training process
+    print(json.dumps(result), flush=True)
+    return result
+
+
+def _bench_table(results: list[dict], run_steps: int) -> str:
+    lines = [f"{'GPU':6} {'steps/s':>8} {'GPU load':>9} {'GPU mem':>9} {'RAM':>8} {'hours':>6} {'price':>7}   "
+             f"for {run_steps:,} steps"]
+    for r in results:
+        if r["ok"]:
+            load = "?" if r["gpu_utilisation_percent"] is None else f"{r['gpu_utilisation_percent']:.0f} %"
+            lines.append(f"{r['gpu']:6} {r['steps_per_second']:8.2f} {load:>9} {r['gpu_memory_peak_gib']:5.1f} GiB "
+                         f"{r['memory_peak_gib']:4.1f} GiB {r['hours']:6.2f} {'$' + format(r['dollars'], '.2f'):>7}")
+        else:
+            lines.append(f"{r['gpu']:6} failed: {r['reason']}")
+    good = [r for r in results if r["ok"]]
+    if len(good) > 1:
+        best = min(good, key=lambda r: r["dollars"])
+        lines.append(f"cheapest: {best['gpu']}")
+    return "\n".join(lines)
+
+
+@app.function(image=image, gpu="A10G", cpu=BENCH_CPU, memory=BENCH_MEMORY, volumes={VOL_MOUNT.as_posix(): vol.read_only()},
+              timeout=2400)
+def bench_a10(focus_labels: bytes, steps: int, run_steps: int) -> dict:
+    return _bench("A10", focus_labels, steps, run_steps)
+
+
+@app.function(image=image, gpu="L40S", cpu=BENCH_CPU, memory=BENCH_MEMORY, volumes={VOL_MOUNT.as_posix(): vol.read_only()},
+              timeout=2400)
+def bench_l40s(focus_labels: bytes, steps: int, run_steps: int) -> dict:
+    return _bench("L40S", focus_labels, steps, run_steps)
+
+
+@app.function(image=image, gpu="H100", cpu=BENCH_CPU, memory=BENCH_MEMORY, volumes={VOL_MOUNT.as_posix(): vol.read_only()},
+              timeout=2400)
+def bench_h100(focus_labels: bytes, steps: int, run_steps: int) -> dict:
+    return _bench("H100", focus_labels, steps, run_steps)
+
+
 @app.local_entrypoint()
 def main(
     stage: str = "prepare",
@@ -1244,11 +1502,15 @@ def main(
     head_steps: int = 15000,
     flow_steps: int = 40000,
     gan_steps: int = 15000,
+    focus_steps: int = 105000,
+    bench_steps: int = 400,
+    focus_vocoder: str = "vocoder_gan",      # the released vocoder keeps the pitch; "vocoder_gan-focus" after focus_gan
     neural: bool = True,
     force_prepare: bool = False,
     force_annotate: bool = False,
 ) -> None:
-    valid = ("all", "prepare", "annotate", "train_acoustic", "train_vocoder", "train_head", "train_flow", "finetune_gen", "export")
+    valid = ("all", "prepare", "annotate", "train_acoustic", "train_vocoder", "train_head", "train_flow", "finetune_gen", "export",
+             "focus_bench", "focus_acoustic", "focus_samples", "focus_head", "focus_flow", "focus_gan", "focus_export")
     if stage not in valid:
         raise ValueError(f"Unknown stage {stage!r}; choose from {valid}")
 
@@ -1272,3 +1534,44 @@ def main(
         finetune_gen.remote(steps=gan_steps, vocoder_kind=VOCODER_KIND)
     if stage in ("all", "export"):
         export.remote(neural=neural)
+
+    # Logical stress; "all" does not include these stages.
+    acoustic, head, flow, gan = (name + FOCUS_SUFFIX for name in ("acoustic", "head", "flow", "vocoder_gan"))
+    if stage == "focus_bench":
+        if bench_steps < BENCH_SETTLE + 100:
+            raise ValueError(f"--bench-steps must be at least {BENCH_SETTLE + 100}")
+        labels, run_steps = FOCUS_LABELS.read_bytes(), focus_steps - BENCH_START
+        calls = [(name, bench.spawn(labels, bench_steps, run_steps)) for name, bench in
+                 (("A10", bench_a10), ("L40S", bench_l40s), ("H100", bench_h100))]
+        results = []
+        for name, call in calls:        # one card that fails must not hide the other's result
+            try:
+                results.append(call.get())
+            except Exception as error:
+                results.append({"gpu": name, "ok": False, "reason": f"{type(error).__name__}: {error}"})
+        print(_bench_table(results, run_steps), flush=True)
+    if stage == "focus_acoustic":
+        # The step count goes on from 85,000 and the rate halves every 30,000 steps of it: a base of 1e-3 gives
+        # 1.4e-4 at the start and 0.9e-4 at step 105,000.
+        train_acoustic.remote(
+            steps=focus_steps,
+            learning_rate=1e-3,
+            female_oversample=female_oversample,
+            checkpoint_every=2500,
+            run_name=acoustic,
+            start_from_run="acoustic",
+            focus_labels=FOCUS_LABELS.read_bytes(),
+        )
+    if stage == "focus_samples":
+        focus_samples.remote(acoustic_run=acoustic)
+    if stage == "focus_head":
+        # Bent pitch: the head of the released model ignores the pitch it is given, and with it the logical stress.
+        train_head.remote(steps=head_steps, acoustic_run=acoustic, run_name=head, head_prosody="bent", init_run="head")
+    if stage == "focus_flow":
+        train_flow.remote(steps=flow_steps, acoustic_run=acoustic, head_run=head, run_name=flow, head_prosody="bent",
+                          init_run="flow")
+    if stage == "focus_gan":
+        finetune_gen.remote(steps=gan_steps, vocoder_kind=VOCODER_KIND, acoustic_run=acoustic, flow_run=flow, run_name=gan,
+                            head_prosody="matched")
+    if stage == "focus_export":
+        export.remote(acoustic_run=acoustic, flow_run=flow, gan_run=focus_vocoder, output=FOCUS_OUTPUT)

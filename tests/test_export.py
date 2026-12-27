@@ -20,7 +20,7 @@ def feed_for(model, row, voice=0, style=0, style_strength=1.0, speed=1.0, pitch_
     feed = {"tokens": ids, "stress": stress, "voice": voices, "speed": torch.tensor([speed]),
             "pitch_shift": torch.tensor([pitch_shift]), "pitch_range": torch.tensor([pitch_range]),
             "style": torch.tensor([style]), "style_strength": torch.tensor([style_strength]),
-            "style_weights": weights}
+            "style_weights": weights, "focus": torch.full_like(ids, -1), "focus_strength": torch.ones(1)}
     return {name: feed[name] for name in input_names(model)}
 
 
@@ -66,13 +66,13 @@ def test_metadata(model):
                             "frontend_fingerprint", "inputs", "outputs", "styles", "speed_per_symbol"]
     assert record["speed_per_symbol"] is True
     assert record["inputs"] == ["tokens", "stress", "voice", "speed", "pitch_shift", "pitch_range", "style",
-                                "style_strength", "style_weights"]
+                                "style_strength", "style_weights", "focus", "focus_strength"]
     assert record["outputs"] == ["audio", "durations"] and record["step"] is None
     assert record["voices"] == ["Anna", "Borys"] and len(record["symbols"]) == 116
     assert (record["sample_rate"], record["hop"], record["max_tokens"], record["max_frames"]) == (24000, 8, 512, 3000)
     assert record["frontend"] == "liltts.ukrainian" and len(record["frontend_fingerprint"]) == 64
     json.dumps(record)
-    bare = metadata(build(style_names=[], voiceless_style_names=[]))
+    bare = metadata(build(style_names=[], voiceless_style_names=[], has_focus_word=False))
     assert bare["styles"] == [] and bare["inputs"][-1] == "pitch_range"
 
 

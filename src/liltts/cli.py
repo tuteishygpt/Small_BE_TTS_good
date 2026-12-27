@@ -32,7 +32,7 @@ def _speak(args, parser):
     try:
         raw, utterances = speak(model, text, voice, peak=None, style=args.style, style_strength=args.style_strength,
                                 speed=args.speed, pitch_shift=args.pitch_offset, pitch_range=args.pitch_span,
-                                focus_strength=args.focus_strength)
+                                focus_strength=args.focus_strength, auto_focus=not args.no_auto_focus)
     except UnreadableText:
         print("Nothing to read: only Belarusian text can be read aloud. No file was written.", file=sys.stderr)
         return 1
@@ -209,7 +209,9 @@ def build_parser():
     speak.add_argument("--style", help="style name or weighted mix such as 'angry:0.9,whispers:0.9'")
     speak.add_argument("--style-strength", type=float, default=1.0)
     speak.add_argument("--focus-strength", type=float, default=None,
-                       help="strength of logical stress (default: 1.0 automatic, 1.5 with *word* markup)")
+                       help="strength of logical stress, 0 to 3 (default: 1.0)")
+    speak.add_argument("--no-auto-focus", action="store_true",
+                       help="logical stress only where the text has *word* markup, never chosen by the model")
     speak.add_argument("--speed", type=float, default=1.0,
                        help="larger is faster; [speed=0.8]words[/speed] in the text changes it for those words")
     speak.add_argument("--pitch-offset", type=float, default=0.0, help="in natural-log units, 0.0578 per semitone")

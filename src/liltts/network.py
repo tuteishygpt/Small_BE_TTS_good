@@ -26,6 +26,14 @@ MAGNITUDE_CAP = 100.0
 SCORER_DROPOUT = 0.3            # a constant of the focus scorer, not the configuration's rate
 STYLE_STRENGTH_RANGE, SPEED_RANGE, PITCH_RANGE_RANGE = (0.0, 4.0), (0.25, 4.0), (0.0, 3.0)
 FOCUS_STRENGTH_RANGE = (0.0, 3.0)
+# What a focus word given by the caller adds at strength 1, on top of what the model has learned (that alone is too weak
+# to be heard). Tuned by ear: the word rises as far as it takes to stand FOCUS_LEAD above the rest, within bounds.
+FOCUS_LEAD, FOCUS_RISE = 3.0, (1.2, 5.0)        # semitones
+FOCUS_REST_DROP = 1.5                           # semitones, all other words of the sentence
+FOCUS_LOUDER, FOCUS_REST_SOFTER = 2.0, 1.0      # dB; softer only after the word
+FOCUS_LONGER = 0.12                             # share of its length
+SEMITONES = 12.0 / math.log(2.0)                # per unit of the pitch channel
+FOCUS_RAMP = 7                                  # frames over which the steps at the word's ends are smoothed
 
 
 class TooManyFrames(ValueError):
@@ -304,6 +312,56 @@ def focus_regions(marks, closing, mask=None):
     return regions if mask is None else regions * mask.long()
 
 
+def focus_speed(speed, marks, strength):
+    """The speed per symbol [B, N] that makes the marked words longer."""
+    return speed / (1.0 + FOCUS_LONGER * strength * (marks > 0).to(torch.float32))
+
+
+def _ramped(values):
+    """Moving average over the frames of [B, T], the ends held."""
+    half = FOCUS_RAMP // 2
+    held = torch.cat((values[:, :1].expand(-1, half), values, values[:, -1:].expand(-1, half)), dim=1)
+    return F.avg_pool1d(held.unsqueeze(1), FOCUS_RAMP, 1)[:, 0]
+
+
+def emphasise(prosody, marks, regions, closing, source, strength, energy_divisor, frame_mask=None):
+    """Raise the marked words [B, N] above the rest of their sentence in the prosody [B, T, 3]; ``regions`` are those
+    of ``focus_regions``.
+
+    A sentence without a marked word stays as it is. Loop-free, so the exported graph runs the same lines.
+    """
+    marked, symbols = marks > 0, marks.shape[1]
+    first = torch.zeros_like(marks[:, :1])
+    sentence = torch.cat((first, closing[:, :-1].long()), dim=1).cumsum(1)
+    before = torch.cat((first, marked[:, :-1].long()), dim=1)
+    word = (marked.long() * (1 - before)).cumsum(1)
+    same_sentence = sentence.unsqueeze(2) == sentence.unsqueeze(1)
+    same_word = marked.unsqueeze(1) & (word.unsqueeze(2) == word.unsqueeze(1))
+    concerned = (marked.unsqueeze(1) & same_sentence).long().sum(2) > 0
+
+    pitch, voiced = prosody[..., 0], prosody[..., 1] > 0
+    voiced = voiced if frame_mask is None else voiced & frame_mask
+    # The height of a symbol is its mean pitch, that of a word its highest symbol.
+    frames = ((source.unsqueeze(2) == torch.arange(symbols, device=source.device).view(1, 1, -1))
+              & voiced.unsqueeze(2)).to(pitch.dtype)
+    held = frames.sum(1)
+    nothing = torch.full((1, 1, 1), -1e4, dtype=pitch.dtype, device=pitch.device)
+    peaks = torch.where(held > 0, (frames * pitch.unsqueeze(2)).sum(1) / held.clamp(min=1.0), nothing[0]).unsqueeze(1)
+    others = torch.where(same_sentence & ~marked.unsqueeze(1), peaks, nothing).amax(2)
+    own = torch.where(same_word, peaks, nothing).amax(2)
+    # Without voiced frames on either side there is nothing to compare: the least rise.
+    known = (others > -1e3) & (own > -1e3)
+    rise = torch.where(known, (others - own) * SEMITONES + FOCUS_LEAD - FOCUS_REST_DROP, torch.zeros_like(own))
+    rise = rise.clamp(*FOCUS_RISE)
+
+    still = torch.zeros_like(rise)
+    height = torch.where(marked, rise, torch.where(concerned, still - FOCUS_REST_DROP, still)) / SEMITONES
+    level = torch.where(marked, still + FOCUS_LOUDER, torch.where(regions == 2, still - FOCUS_REST_SOFTER, still))
+    level = level * (math.log(10.0) / 20.0 / energy_divisor)
+    height, level = (_ramped(value.gather(1, source)) * strength for value in (height, level))
+    return torch.stack((pitch + height, prosody[..., 1], prosody[..., 2] + level), dim=-1)
+
+
 class FrameStage(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -329,7 +387,7 @@ class FrameStage(nn.Module):
             e = e + style_vector(self.style_table, style, strength)
         if frame_focus is not None and hasattr(self, "focus_table"):
             ff_vec = self.focus_table(frame_focus)
-            e = e + (ff_vec * focus_strength if focus_strength != 1.0 else ff_vec)
+            e = e + (ff_vec * focus_strength if torch.is_tensor(focus_strength) or focus_strength != 1.0 else ff_vec)
         return masked(e, frame_mask)
 
 
@@ -353,7 +411,7 @@ class ProsodyStage(nn.Module):
         prosody = self.readout(g)
         if frame_focus is not None and hasattr(self, "focus_delta"):
             delta = self.focus_delta(frame_focus).to(prosody.dtype)
-            if focus_strength != 1.0:
+            if torch.is_tensor(focus_strength) or focus_strength != 1.0:
                 delta = delta * focus_strength
             delta = torch.stack((delta[..., 0], torch.zeros_like(delta[..., 1]), delta[..., 2]), dim=-1)
             prosody = prosody + delta
@@ -621,6 +679,10 @@ class Network(nn.Module):
             if config.prosody_focus:
                 regions = focus_regions(marks, self.closing[ids], mask)
 
+        # The rule of ``emphasise`` is for words the caller has chosen; the model's own choice stays as subtle as learned.
+        given = focus is not None and bool((focus > 0).any())
+        if given:
+            speed = focus_speed(speed, marks, focus_strength)
         counts = frame_counts(self.timing_stage(h, mask), sounding, speed, mask)
         totals = counts.sum(1)
         if int(totals.min()) < 1:
@@ -646,6 +708,9 @@ class Network(nn.Module):
                 else:
                     where = where & self.style_voices_vowels[style].unsqueeze(1)
             prosody = voice_vowels(prosody, where)
+        if given:
+            prosody = emphasise(prosody, marks, focus_regions(marks, self.closing[ids], mask), self.closing[ids], source,
+                                focus_strength, config.energy_divisor, frame_mask)
         if pitch_range != 1.0:
             prosody = scale_pitch_range(prosody, pitch_range, frame_mask)
         plain, shifted = conditioning(prosody, pitch_shift)

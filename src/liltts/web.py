@@ -32,6 +32,8 @@ def check_graph(path, model):
         "style_strength": np.ones(1, dtype=np.float32),
         "style_weights": np.zeros((1, len(model.config.style_names) + 1), dtype=np.float32),
     }
+    feed["focus"] = np.full_like(feed["tokens"], -1)
+    feed["focus_strength"] = np.ones(1, dtype=np.float32)
     session = onnxruntime.InferenceSession(str(path), providers=["CPUExecutionProvider"])
     started = time.perf_counter()
     audio = session.run(["audio"], {name: feed[name] for name in input_names(model)})[0][0]

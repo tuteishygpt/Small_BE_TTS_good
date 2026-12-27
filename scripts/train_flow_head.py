@@ -22,6 +22,7 @@ from vocos.feature_extractors import MelSpectrogramFeatures
 from liltts.batching import LengthGroupedSampler, assemble
 from liltts.checkpoint import load_checkpoint
 from liltts.dataset import SpeechDataset
+from bent_pitch import MODES, pitch_following, training_batch
 from generator_parts import head_sizes, new_flow_head, new_head
 
 
@@ -39,7 +40,11 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--mu", type=Path, required=True, help="pretrained L1 MelStage head.pt")
     parser.add_argument("--small", action="store_true", help="compact ~2.58M SmallFlowDecoder (ConvNeXt)")
-    parser.add_argument("--head-prosody", choices=("recorded", "own"), default="own")
+    parser.add_argument("--head-prosody", choices=MODES, default="own",
+                        help="prosody the head is trained on; own: the model's prediction, which teaches it to ignore the "
+                             "pitch; matched, bent: see scripts/bent_pitch.py")
+    parser.add_argument("--bent-share", type=float, default=0.5, help="part of the rows with bent pitch (bent)")
+    parser.add_argument("--init", type=Path, help="flow.pt to start from; the head of --mu is kept")
     parser.add_argument("--strengths", type=Path)
     parser.add_argument("--steps", type=int, default=40000)
     parser.add_argument("--lr", type=float, default=3e-4)
@@ -77,6 +82,15 @@ def main():
         n_mels=sizes["mel_band_count"], padding="center",
     ).to(device)
 
+    if args.init:
+        saved = torch.load(args.init, map_location="cpu", weights_only=True)
+        # With its mean and deviation: the weights are only right for the scale they were trained on.
+        start = {name: value for name, value in saved["ema"].items() if not name.startswith("mu_stage.")}
+        missing, unknown = flow.load_state_dict(start, strict=False)
+        if unknown or any(not name.startswith("mu_stage.") for name in missing):
+            raise ValueError(f"{args.init} is a flow of another shape")
+
+    matched = args.head_prosody in ("matched", "bent")
     there = lambda name: args.data / name if (args.data / name).exists() else None
     options = dict(force_vowel_voicing=True, style_file=there("styles.json"),
                    focus_file=there("focus.json"), strength_file=args.strengths)
@@ -95,6 +109,8 @@ def main():
             count += mel.numel()
         mean = s1 / max(1, count)
         std = math.sqrt(max(1e-6, s2 / max(1, count) - mean * mean))
+        if args.init:
+            mean, std = float(flow.mean), float(flow.std)
         flow.mean.fill_(mean)
         flow.std.fill_(std)
 
@@ -116,8 +132,11 @@ def main():
         with torch.no_grad():
             for idx in range(n):
                 batch = assemble([val[idx]], device)
-                acoustic, mask, prosody = states(model, batch, args.head_prosody)
-                target = feature(batch["waveform"].float())[..., :mask.shape[1]].transpose(1, 2)
+                if matched:
+                    acoustic, mask, prosody, target = training_batch(model, batch, feature)
+                else:
+                    acoustic, mask, prosody = states(model, batch, args.head_prosody)
+                    target = feature(batch["waveform"].float())[..., :mask.shape[1]].transpose(1, 2)
                 total += float(ema.loss(acoustic, prosody, mask, target, generator=gen))
         return round(total / max(1, n), 4)
 
@@ -129,8 +148,11 @@ def main():
         indices = next(sampler)
         batch = assemble([data[i] for i in indices], device)
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            acoustic, mask, prosody = states(model, batch, args.head_prosody)
-            target = feature(batch["waveform"].float())[..., :mask.shape[1]].transpose(1, 2)
+            if matched:
+                acoustic, mask, prosody, target = training_batch(model, batch, feature, args.head_prosody, args.bent_share)
+            else:
+                acoustic, mask, prosody = states(model, batch, args.head_prosody)
+                target = feature(batch["waveform"].float())[..., :mask.shape[1]].transpose(1, 2)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             loss = flow.loss(acoustic, prosody, mask, target)
         optimizer.zero_grad(set_to_none=True)
@@ -153,7 +175,11 @@ def main():
                 "step": step,
             }
             torch.save(payload, args.output / "flow.pt")
-            print(json.dumps({"step": step, "val_flow": evaluate()}), flush=True)
+            result = {"step": step, "val_flow": evaluate()}
+            if matched:
+                few = (assemble([val[i]], device) for i in range(min(16, len(val))))
+                result["pitch_following"] = pitch_following(model, ema, few, feature)
+            print(json.dumps(result), flush=True)
     print("done", flush=True)
 
 

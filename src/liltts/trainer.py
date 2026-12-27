@@ -37,7 +37,7 @@ RECIPE_FLAGS = ("frames_per_batch", "batch_rows_limit", "learning_rate", "warmup
 VALIDATION_MONITORS = ("pause_presence_accuracy", "pause_frames_ratio", "pitch_miss_semitones",
                        "pitch_variation_ratio", "loudness_variation_ratio", "voiced_flag_accuracy",
                        "total_frames_ratio", "total_frames_miss", "focus_accuracy")
-ADDED_FREELY = ("voice_names", "style_names", "has_focus_word", "voiceless_style_names")
+ADDED_FREELY = ("voice_names", "style_names", "has_focus_word", "prosody_focus", "voiceless_style_names")
 DEADLINE_REREAD_SECONDS = 30.0
 
 
@@ -395,7 +395,7 @@ def branch(trainer, data, checkpoint, other_data=False, new_voices_from=None):
         return list(new.get(key, ()))[:len(former)] == former
 
     if rest(old) != rest(new) or not extends("voice_names") or not extends("style_names") \
-            or (old.get("has_focus_word", False) and not new.get("has_focus_word", False)):
+            or any(old.get(key, False) and not new.get(key, False) for key in ("has_focus_word", "prosody_focus")):
         raise ValueError("a new run may only add voices and styles after the existing ones, and the focus stage")
 
     stored = checkpoint["model_side_tensors"]

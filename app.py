@@ -12,6 +12,7 @@ from liltts.belg2p_backend import needs_normalization
 from liltts.network import SPEED_RANGE
 from liltts.speak import (
     BROWSER_MARGIN,
+    MARKED_FOCUS_STRENGTH,
     PEAK,
     add_final_mark,
     cut_piece,
@@ -19,7 +20,7 @@ from liltts.speak import (
     read_speed_tags,
     split_sentences,
 )
-from liltts.text import MARK, UnreadableText, phonemize
+from liltts.text import MARK, UnreadableText, phonemize_with_focus
 
 ROOT = Path(__file__).resolve().parent
 CHECKPOINT_PATH = ROOT / "checkpoints" / "inference.pt"
@@ -53,7 +54,12 @@ def load_torch():
     return load_checkpoint(str(CHECKPOINT_PATH), device="cpu")
 
 
-def speak_onnx(text: str, voice: str, speed: float, pitch_shift: float, pitch_range: float):
+def has_focus(backend: str) -> bool:
+    return "focus" in load_onnx()[1]["inputs"] if backend == BACKEND_ONNX else load_torch().has_focus
+
+
+def speak_onnx(text: str, voice: str, speed: float, pitch_shift: float, pitch_range: float,
+               auto_focus: bool = False, focus_strength: float = MARKED_FOCUS_STRENGTH):
     session, meta = load_onnx()
     voices = meta["voices"]
     if voice not in voices:
@@ -79,7 +85,7 @@ def speak_onnx(text: str, voice: str, speed: float, pitch_shift: float, pitch_ra
     def say(piece: str, first: int):
         with_marks, factor, later = marked(piece, first) if changes else (piece, 1.0, [])
         try:
-            phonemes = phonemize(with_marks)
+            phonemes, focus = phonemize_with_focus(with_marks)
         except UnreadableText:
             return
         if len(phonemes) <= cap:
@@ -88,9 +94,16 @@ def speak_onnx(text: str, voice: str, speed: float, pitch_shift: float, pitch_ra
             for seg_factor, start, stop in zip([factor] + later, steps, steps[1:]):
                 val = min(max(speed * seg_factor, SPEED_RANGE[0]), SPEED_RANGE[1])
                 rate.extend([val] * (stop - start))
+            further = {}
+            if "focus" in meta["inputs"]:
+                # -1 asks the model to choose the words itself; zeros are a sentence without logical stress.
+                marks = focus if focus is not None else [-1 if auto_focus else 0] * len(phonemes)
+                further["focus"] = np.array([marks], dtype=np.int64)
+                further["focus_strength"] = np.array([focus_strength if focus is not None else 1.0], dtype=np.float32)
             audio, _ = session.run(
                 None,
                 {
+                    **further,
                     "tokens": np.array([phonemes.ids], dtype=np.int64),
                     "stress": np.array([phonemes.stress], dtype=np.int64),
                     "voice": np.array([voice_id], dtype=np.int64),
@@ -121,7 +134,8 @@ def speak_onnx(text: str, voice: str, speed: float, pitch_shift: float, pitch_ra
     return limit_peak(np.concatenate(waves), PEAK), spoken, sample_rate
 
 
-def synthesize_ui(text: str, backend: str, voice: str, speed: float, pitch_shift: float, pitch_range: float):
+def synthesize_ui(text: str, backend: str, voice: str, speed: float, pitch_shift: float, pitch_range: float,
+                  auto_focus: bool = False, focus_strength: float = MARKED_FOCUS_STRENGTH):
     if not text or not text.strip():
         return None, "Увядзіце тэкст для агучвання.", ""
 
@@ -130,16 +144,20 @@ def synthesize_ui(text: str, backend: str, voice: str, speed: float, pitch_shift
     except ValueError as err:
         return None, f"Памылка ў тэгах хуткасці: {err}", ""
 
-    norm_issue = needs_normalization(plain_text)
+    norm_issue = needs_normalization(plain_text.replace("*", ""))
     warning = ""
     if norm_issue is not None:
         reason, piece = norm_issue
         warning = f" | Увага: знайдзена «{piece}» ({reason}) — лічбы, скароты і лацінку лепш пісаць словамі."
 
+    if "*" in plain_text and not has_focus(backend):
+        warning += " | Увага: гэтая мадэль не ўмее лагічнага націску, зорачкі ігнаруюцца."
+
     t0 = time.perf_counter()
     try:
         if backend == BACKEND_ONNX:
-            wav, utterances, sr = speak_onnx(text, voice, float(speed), float(pitch_shift), float(pitch_range))
+            wav, utterances, sr = speak_onnx(text, voice, float(speed), float(pitch_shift), float(pitch_range),
+                                             bool(auto_focus), float(focus_strength))
         else:
             from liltts.speak import speak
 
@@ -152,6 +170,8 @@ def synthesize_ui(text: str, backend: str, voice: str, speed: float, pitch_shift
                 speed=float(speed),
                 pitch_shift=float(pitch_shift),
                 pitch_range=float(pitch_range),
+                auto_focus=bool(auto_focus),
+                focus_strength=float(focus_strength) if "*" in plain_text else None,
             )
             sr = model.config.sampling_rate_hz
     except UnreadableText:
@@ -186,7 +206,8 @@ def build_demo() -> gr.Blocks:
     with gr.Blocks(title="Беларускі TTS — Small_BE_TTS_good") as demo:
         gr.Markdown(
             "## Беларускі сінтэз маўлення (`Small_BE_TTS_good`)\n"
-            "Лакальны запуск. Падтрымліваюцца `[speed=0.85]фрагмент[/speed]` і націск праз камбінаваны знак `́` (U+0301)."
+            "Лакальны запуск. Падтрымліваюцца `[speed=0.85]фрагмент[/speed]` і націск праз камбінаваны знак `́` (U+0301). "
+            "Лагічны націск: `Я *ўчора* купіла машыну` (калі мадэль яго ўмее)."
         )
 
         text_in = gr.Textbox(
@@ -208,6 +229,12 @@ def build_demo() -> gr.Blocks:
             )
             pitch_range_in = gr.Slider(0.5, 1.8, value=1.0, step=0.05, label="Дыяпазон інтанацыі")
 
+        with gr.Row():
+            focus_strength_in = gr.Slider(0.0, 3.0, value=MARKED_FOCUS_STRENGTH, step=0.1,
+                                          label="Сіла лагічнага націску", info="Для слоў у *зорачках*")
+            auto_focus_in = gr.Checkbox(value=False, label="Аўтаматычны лагічны націск",
+                                        info="Без зорачак мадэль сама выбера слова ў сказе")
+
         btn = gr.Button("Агучыць", variant="primary")
         audio_out = gr.Audio(label="Аўдыя (24 кГц)", type="numpy", format="wav", autoplay=False)
         status_out = gr.Markdown("")
@@ -220,7 +247,8 @@ def build_demo() -> gr.Blocks:
             label="Прыклады",
         )
 
-        inputs = [text_in, backend_in, voice_in, speed_in, pitch_shift_in, pitch_range_in]
+        inputs = [text_in, backend_in, voice_in, speed_in, pitch_shift_in, pitch_range_in,
+                  auto_focus_in, focus_strength_in]
         outputs = [audio_out, status_out, ipa_out]
         btn.click(synthesize_ui, inputs=inputs, outputs=outputs)
         text_in.submit(synthesize_ui, inputs=inputs, outputs=outputs)

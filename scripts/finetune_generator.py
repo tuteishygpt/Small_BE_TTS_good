@@ -30,6 +30,7 @@ from liltts.checkpoint import load_checkpoint
 from liltts.dataset import SpeechDataset
 from liltts.network import conditioning
 from liltts.text import phonemize
+from bent_pitch import recorded_states
 from frozen_states import batch_states, cache_states, compare, frame_mask
 from generator_parts import acoustic_parameters, head_sizes, is_small_flow, new_flow_head, new_head, new_vocoder, pretrained_vocoder
 
@@ -44,6 +45,8 @@ def states(model, batch):
 
 
 def states_with_prosody(model, batch, head_prosody="recorded"):
+    if head_prosody == "matched":           # for a head trained with matched or bent pitch
+        return recorded_states(model, batch)
     own = torch.zeros(batch["symbol_ids"].shape[0], dtype=torch.bool, device=batch["symbol_ids"].device)
     passed = model.recorded_pass(batch, 0.0, recorded=own, tests=False)
     prosody = passed.condition if head_prosody == "own" else batch["prosody_frames"]
@@ -120,7 +123,7 @@ def main():
     group.add_argument("--head", type=Path)
     group.add_argument("--flow", type=Path, help="frozen FlowMelStage checkpoint (flow.pt): only the vocoder is fine-tuned")
     parser.add_argument("--flow-steps", type=int, default=10)
-    parser.add_argument("--head-prosody", choices=("recorded", "own"), default="recorded")
+    parser.add_argument("--head-prosody", choices=("recorded", "own", "matched"), default="recorded")
     parser.add_argument("--head-width", type=int, default=256)
     parser.add_argument("--head-layers", type=int, default=4)
     parser.add_argument("--vocoder", default="pretrained"); parser.add_argument("--vocoder-init", type=Path)

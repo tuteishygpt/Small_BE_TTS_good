@@ -384,7 +384,7 @@ def test_graph_arithmetic_follows_the_batched_path(rows):
                    for name, default in (("speed", 1.0), ("pitch_shift", 0.0), ("pitch_range", 1.0))]
         with torch.no_grad():
             audio, counts = single(ids, torch.zeros_like(ids), torch.tensor([voice]), *scalars, torch.tensor([voice]),
-                                   torch.ones(1), seeded_noise(count, 1))
+                                   torch.ones(1), torch.full_like(ids, -1), torch.ones(1), seeded_noise(count, 1))
         assert torch.equal(counts, diagnostics.frame_counts) and audio.shape == waveform.shape
         assert float(waveform.abs().max()) > 0.01 and float((audio - waveform).abs().max()) < 2e-3
 
@@ -421,6 +421,8 @@ def test_onnx_graph_of_a_source_filter_model(rows, tmp_path, external):
         if model.has_styles:
             feed.update(style=torch.tensor([voice]), style_strength=torch.tensor([1.2]),
                         style_weights=torch.zeros(1, len(model.config.style_names) + 1))
+        if model.has_focus:
+            feed.update(focus=torch.full_like(ids, -1), focus_strength=torch.ones(1))
         if not external:
             audio, counts = session.run(None, {name: value.numpy() for name, value in feed.items()})
             again, _ = session.run(None, {name: value.numpy() for name, value in feed.items()})

@@ -148,6 +148,7 @@ def test_v2_onnx_export_and_ort_parity(tmp_path):
             "speed": torch.tensor([1.0]), "pitch_shift": torch.tensor([0.0]),
             "pitch_range": torch.tensor([1.0]), "style": torch.tensor([st]),
             "style_strength": torch.tensor([1.3]), "style_weights": sw,
+            "focus": torch.full_like(tokens, -1), "focus_strength": torch.ones(1),
         }
         with torch.no_grad():
             pt_audio, pt_dur = single(*feed.values())

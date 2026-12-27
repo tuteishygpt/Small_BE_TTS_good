@@ -21,6 +21,7 @@ from vocos.loss import MelSpecReconstructionLoss
 from liltts.batching import LengthGroupedSampler, assemble
 from liltts.checkpoint import load_checkpoint
 from liltts.dataset import SpeechDataset
+from bent_pitch import MODES, pitch_following, training_batch
 from frozen_states import batch_states, cache_states, compare, frame_mask
 from generator_parts import head_sizes, new_head, stored_vocoder
 
@@ -50,8 +51,10 @@ def main():
     parser.add_argument("--seed", type=int, help="seed of the head's first weights (default: not fixed)")
     parser.add_argument("--cache-states", action="store_true", help="compute the frozen model's states once for every recording "
                         "(scripts/frozen_states.py) instead of at every step")
-    parser.add_argument("--head-prosody", choices=("recorded", "own"), default="recorded",
-                        help="prosody triple fed to the mel head (own matches synthesis)")
+    parser.add_argument("--head-prosody", choices=MODES, default="recorded",
+                        help="prosody the head is trained on; own: the model's prediction, which teaches it to ignore the "
+                             "pitch; matched, bent: see scripts/bent_pitch.py")
+    parser.add_argument("--bent-share", type=float, default=0.5, help="part of the rows with bent pitch (bent)")
     parser.add_argument("--batch-frames", type=int, default=9000)
     parser.add_argument("--max-batch", type=int, default=32)
     parser.add_argument("--bf16", action="store_true")
@@ -86,6 +89,8 @@ def main():
     def kind(key):
         return names.get(key) or ("question" if key.startswith("qq_") else "statement" if key.startswith("qs_") else "neutral")
 
+    matched = args.head_prosody in ("matched", "bent")
+
     def evaluate(ceiling=False):
         """Held-out, by tag: the head's mel error (absolute, log-mel) and, once, the vocoder's on the recordings."""
         head.eval()
@@ -96,8 +101,11 @@ def main():
                 for index in range(limit):
                     item = data[index]
                     batch = assemble([item], device)
-                    acoustic, mask, prosody = states_with_prosody(model, batch, args.head_prosody)
-                    target = feature(batch["waveform"])[..., :mask.shape[1]].transpose(1, 2)
+                    if matched:
+                        acoustic, mask, prosody, target = training_batch(model, batch, feature)
+                    else:
+                        acoustic, mask, prosody = states_with_prosody(model, batch, args.head_prosody)
+                        target = feature(batch["waveform"])[..., :mask.shape[1]].transpose(1, 2)
                     values = {"head": float((head(acoustic, prosody, mask) - target).abs().mean())}
                     if ceiling:
                         wave = batch["waveform"]
@@ -108,8 +116,12 @@ def main():
                         for name, value in values.items():
                             total, weight = sums.get((group, name), (0.0, 0))
                             sums[(group, name)] = (total + value, weight + 1)
+        result = {f"{group}/{name}": round(total / weight, 4) for (group, name), (total, weight) in sorted(sums.items())}
+        if matched:
+            few = (assemble([held[0][i]], device) for i in range(min(16, len(held[0]))))
+            result["pitch_following"] = pitch_following(model, head, few, feature)
         head.train()
-        return {f"{group}/{name}": round(total / weight, 4) for (group, name), (total, weight) in sorted(sums.items())}
+        return result
 
     print(json.dumps({"step": 0, "head_parameters": sum(p.numel() for p in head.parameters()), "held_out": evaluate(ceiling=True)}), flush=True)
     data = SpeechDataset(args.data / "annotations" / "train.jsonl", c, keep_in_memory=not args.no_warmup, **options)
@@ -130,13 +142,16 @@ def main():
         indices = next(sampler)
         batch = assemble([data[i] for i in indices], device)
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            if cached is None:
+            if matched:
+                acoustic, mask, prosody, target = training_batch(model, batch, feature, args.head_prosody, args.bent_share)
+            elif cached is None:
                 acoustic, mask, prosody = states_with_prosody(model, batch, args.head_prosody)
             else:
                 mask = frame_mask(batch)
                 acoustic = batch_states(cached, indices, mask)
                 prosody = batch["prosody_frames"]
-            target = feature(batch["waveform"].float())[..., :mask.shape[1]].transpose(1, 2)
+            if not matched:
+                target = feature(batch["waveform"].float())[..., :mask.shape[1]].transpose(1, 2)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             loss = ((head(acoustic, prosody, mask) - target).abs().mean(-1) * mask).sum() / mask.sum()
         optimizer.zero_grad(set_to_none=True)

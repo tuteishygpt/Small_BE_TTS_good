@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .network import conditioning, frame_counts, scale_pitch_range, style_vector, voice_vowels
+from .network import conditioning, emphasise, focus_speed, frame_counts, scale_pitch_range, style_vector, voice_vowels
 from .sourcefilter import EXTRA_SUBFRAMES, LOG_MAGNITUDE_BOUNDS
 from .text import FRONTEND_IDENTITY, SYMBOLS, frontend_fingerprint
 
@@ -21,7 +21,8 @@ PHASE_STEPS = 1 << 24       # fractions of a cycle carried from frame to frame a
 
 def input_names(model):
     names = ("tokens", "stress", "voice", "speed", "pitch_shift", "pitch_range")
-    return names + (("style", "style_strength", "style_weights") if model.has_styles else ())
+    names += ("style", "style_strength", "style_weights") if model.has_styles else ()
+    return names + (("focus", "focus_strength") if model.has_focus else ())
 
 
 def synthesis_kernel(fft_size):
@@ -198,14 +199,21 @@ class SingleUtterance(nn.Module):
 
     def forward(self, tokens, stress, voice, speed, pitch_shift, pitch_range, *further):
         """``further``: style id, style strength and style_weights [1, 1 + styles] (for a model with styles),
-        then the noise if it is external. When ``style_weights[:, 1:]`` has any non-zero entry it overrides
+        focus marks [1, N] and focus strength [1] (for a model with the focus stage), then the noise if it is
+        external. Focus marks are 1 on the symbols of the stressed words and 0 elsewhere; a negative value
+        anywhere leaves the choice of the words to the model. When ``style_weights[:, 1:]`` has any non-zero entry it overrides
         ``style`` for continuous emotion mixing; all-zero weights fall back to the discrete ``style`` id."""
         model = self.model
         config = model.config
         noise = further[-1] if self.noise_input else None
+        further = further[:-1] if self.noise_input else further
+        focus = focus_strength = None
+        if model.has_focus:
+            focus, focus_strength = further[-2:]
+            further = further[:-2]
         if model.has_styles:
             style, style_strength = further[:2]
-            if len(further) >= (4 if self.noise_input else 3):
+            if len(further) >= 3:
                 style_weights = further[2]
             else:
                 style_weights = torch.zeros(1, len(config.style_names) + 1, device=tokens.device, dtype=style_strength.dtype)
@@ -219,10 +227,14 @@ class SingleUtterance(nn.Module):
         sounding = model.sounding[tokens]
         regions = None
         if model.has_focus:
-            marks = focus_marks(model.focus_stage.scores(h)[0], sounding[0], model.closing[tokens][0])
+            chosen = focus_marks(model.focus_stage.scores(h)[0], sounding[0], model.closing[tokens][0])
+            marks = torch.where((focus < 0).any(), chosen, focus[0])
             h = model.focus_stage(h, marks.unsqueeze(0))
-            if config.prosody_focus:
-                regions = focus_regions_single(marks, model.closing[tokens][0]).unsqueeze(0)
+            word_regions = focus_regions_single(marks, model.closing[tokens][0]).unsqueeze(0)
+            regions = word_regions if config.prosody_focus else None
+            marks = marks.unsqueeze(0)
+            given = focus_strength * (focus >= 0).all().to(speed.dtype)     # 0: the model chose the words itself
+            speed = focus_speed(speed, marks, given)
 
         counts = frame_counts(model.timing_stage(h), sounding, speed, exact=False)
         ends = counts.cumsum(1)
@@ -231,8 +243,10 @@ class SingleUtterance(nn.Module):
 
         frame_focus = regions.gather(1, source) if regions is not None else None
         style_vec = style_vector(model.frame_stage.style_table, eff_style, style_strength) if (eff_style is not None and config.style_film) else None
-        e = model.frame_stage(h, counts, ends, source, voice, eff_style, style_strength, frame_focus=frame_focus)
-        g, prosody = model.prosody_stage(e, style_vec=style_vec, frame_focus=frame_focus)
+        e = model.frame_stage(h, counts, ends, source, voice, eff_style, style_strength, frame_focus=frame_focus,
+                              focus_strength=1.0 if focus_strength is None else focus_strength)
+        g, prosody = model.prosody_stage(e, style_vec=style_vec, frame_focus=frame_focus,
+                                         focus_strength=1.0 if focus_strength is None else focus_strength)
         vowels = model.vowel[tokens].gather(1, source)
         if eff_style is not None:
             voiceless = (~model.style_voices_vowels).to(eff_style.dtype)
@@ -241,7 +255,10 @@ class SingleUtterance(nn.Module):
             uw = use_weights.squeeze(1)
             is_voiceless = (uw & mix_voiceless) | ((~uw) & single_voiceless)
             vowels = vowels & (~is_voiceless).unsqueeze(1)
-        prosody = scale_pitch_range(voice_vowels(prosody, vowels), pitch_range)
+        prosody = voice_vowels(prosody, vowels)
+        if model.has_focus:
+            prosody = emphasise(prosody, marks, word_regions, model.closing[tokens], source, given, config.energy_divisor)
+        prosody = scale_pitch_range(prosody, pitch_range)
         plain, shifted = conditioning(prosody, pitch_shift)
         acoustic = model.acoustic_stage(g, plain, voice=voice, style_vec=style_vec)
         if config.source_filter:
@@ -272,7 +289,9 @@ def example_inputs(model, symbols=24):
               torch.zeros(1, symbols, dtype=torch.long), torch.zeros(1, dtype=torch.long), one, torch.zeros(1), one)
     if model.has_styles:
         weights = torch.zeros(1, len(model.config.style_names) + 1)
-        return inputs + (torch.ones(1, dtype=torch.long), one, weights)
+        inputs += (torch.ones(1, dtype=torch.long), one, weights)
+    if model.has_focus:
+        inputs += (torch.full((1, symbols), -1, dtype=torch.long), one)
     return inputs
 
 
@@ -306,6 +325,8 @@ def export_onnx(model, path, opset=DEFAULT_OPSET, noise_input=False):
     # "speed" holds one value for the utterance or one per symbol (it divides the frames of every symbol).
     axes = {"tokens": {1: "tokens"}, "stress": {1: "tokens"}, "speed": {0: "one_or_tokens"},
             "audio": {1: "samples"}, "durations": {1: "tokens"}}
+    if model.has_focus:
+        axes["focus"] = {1: "tokens"}
     if noise_input:
         generator = torch.Generator().manual_seed(0)
         inputs += (torch.randn(1, model.config.frame_shift_samples * model.config.frame_limit, generator=generator),)
