@@ -1,0 +1,33 @@
+liltts
+Copyright 2026 The liltts authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE). Trained weights are distributed
+separately under the MIT licence, the dataset under CC BY 4.0.
+
+liltts was inspired by the work of others, which we took as examples:
+
+- tiny-voca (https://github.com/n4ze3m/tiny-voca): a small text-to-speech model that runs in the browser.
+- FastSpeech and FastSpeech 2 (Ren et al.): non-autoregressive speech synthesis with predicted
+  durations, pitch and energy.
+- Vocos (Hubert Siuzdak, "Vocos: Closing the gap between time-domain and Fourier-based neural
+  vocoders for high-quality audio synthesis"): the wave stage follows its architecture, and the
+  scripts that train the mel and wave stages use the discriminators and losses of the `vocos` package.
+- GrainSpeech: the structure and texture terms of the joint fine-tuning.
+- HiFi-GAN and UnivNet: the multi-period and multi-resolution critics of the acoustic model's
+  training follow their discriminators.
+- Neural Homomorphic Vocoder: the idea of the source-filter stage used while the acoustic model trains.
+
+It also uses or follows:
+
+- Wiktionary, module uk-pron: the Ukrainian pronunciation rules of `liltts.ukrainian` follow it.
+- ukrainian-word-stress (lang-uk): automatic stress and the stress dictionary of the web export.
+- num2words: the number-to-words rules of the browser text front end follow it.
+- ONNX Runtime and ONNX Runtime Web: running the exported graph.
+
+The Belarusian front end in `rust/` is a separate package under LGPL-3.0-only (see rust/LICENSE.md):
+
+- belg2p-rs (https://github.com/idegterov/belg2p-rs), LGPL-3.0: the Rust port it is forked from.
+- BelG2P (https://github.com/Belarus/BelG2P), LGPL-3.0: the pronunciation rules.
+- BelVoice (https://github.com/Belarus/BelVoice), LGPL-3.0: stress dictionaries and the StressML model.
+- GrammarDB (https://github.com/Belarus/GrammarDB), CC BY-SA 4.0: the data in rust/data/dictionary.fst
+  and in the stress dictionaries.

@@ -1,0 +1,22 @@
+# Python / pytest
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Training outputs & local artifacts
+runs/
+samples/
+onnx/
+wheels/
+belg2p_cache.jsonl
+*.whl
+*.onnx
+*.pt
+*.wav
+*.int16
+*.npz
+
+# Rust build
+rust/target/

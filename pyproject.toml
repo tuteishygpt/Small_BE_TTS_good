@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "liltts"
+version = "0.1.0"
+description = "Belarusian text-to-speech on liltts v2 architecture with BelG2P front end"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = ["torch>=2.4", "numpy", "soundfile"]
+
+[project.optional-dependencies]
+export = ["onnx", "onnxruntime"]
+data = ["librosa==0.11.0", "scipy", "pyarrow", "torchaudio", "transformers"]
+evaluation = ["librosa==0.11.0", "scipy", "faster-whisper", "jiwer"]
+vocoder = ["vocos"]
+test = ["pytest", "onnx", "onnxruntime", "scipy"]
+
+[project.scripts]
+liltts = "liltts.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+liltts = ["be_stress.txt"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

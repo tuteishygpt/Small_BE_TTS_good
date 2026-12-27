@@ -1,0 +1,31 @@
+[package]
+name = "be-phonemizer"
+version = "0.2.0"
+edition = "2021"
+license = "LGPL-3.0-only"
+description = "Belarusian text -> stress -> IPA -> TTS symbols (fork of belg2p-rs with BelVoice stress)"
+
+[lib]
+name = "be_phonemizer"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "be-phonemizer"
+path = "src/main.rs"
+
+[features]
+python = ["dep:pyo3"]
+
+[dependencies]
+fst = "=0.4.7"
+libm = "0.2"
+matrixmultiply = "0.3"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+serde_json = "1"
+unicode-general-category = "1"
+unicode-normalization = "0.1"
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py310"], optional = true }
+
+[profile.release]
+lto = true
+codegen-units = 1

@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "be-phonemizer"
+version = "0.2.0"
+description = "Belarusian phonemizer in Rust: BelVoice stress, BelG2P rules, TTS symbols"
+license = { text = "LGPL-3.0-only" }
+requires-python = ">=3.10"
+
+[tool.maturin]
+features = ["python"]
