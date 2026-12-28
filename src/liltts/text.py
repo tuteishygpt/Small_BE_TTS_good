@@ -90,10 +90,10 @@ def sentence_words(ids):
     return sentences
 
 
-def _phonemize(text, focus):
+def _phonemize(text, focus, normalize):
     if not isinstance(text, str) or not text.strip():
         raise ValueError("the text must be a non-empty string")
-    spoken = frontend().phonemize(text, focus=focus)
+    spoken = frontend().phonemize(text, focus=focus, normalize=normalize)
     if not SOUNDING_IDS.intersection(spoken.ids):
         raise UnreadableText("there is nothing to pronounce in this text")
     phones = Phonemes(
@@ -106,17 +106,19 @@ def _phonemize(text, focus):
     return phones, (None if spoken.focus is None else list(spoken.focus))
 
 
-def phonemize(text, auto_stress=None):
+def phonemize(text, auto_stress=None, normalize=True):
     """Convert Belarusian text to ``Phonemes``.
 
     Words with a stress mark (U+0301) keep it, all others get their stress automatically.
+    Numbers, abbreviations and foreign words are read in words; ``normalize=False`` takes the text as it is
+    written, for transcripts, which must say what the speaker said.
     ``Phonemes.marks`` holds, for every ``MARK`` in the text, the symbol where the next word begins.
     """
     del auto_stress  # BelG2P needs lexical stress, so it is always filled in.
-    return _phonemize(text, focus=False)[0]
+    return _phonemize(text, False, normalize)[0]
 
 
-def phonemize_with_focus(text, auto_stress=None):
+def phonemize_with_focus(text, auto_stress=None, normalize=True):
     """Phonemise Belarusian text that may contain ``*word*`` logical-stress markup.
 
     Returns ``(Phonemes, focus)`` where ``focus`` is ``None`` when no ``*...*`` markers appear,
@@ -124,4 +126,4 @@ def phonemize_with_focus(text, auto_stress=None):
     starred words. A long consonant shared by two words belongs to both.
     """
     del auto_stress
-    return _phonemize(text, focus=True)
+    return _phonemize(text, True, normalize)

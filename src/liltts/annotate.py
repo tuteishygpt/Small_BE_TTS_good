@@ -230,8 +230,9 @@ def annotate(features, output, source_revision, config=None, device="cuda", spli
         log(f"{len(new_texts)} transcripts go through the front end")
         with open(output / "phonemes.jsonl", "a", encoding="utf-8") as handle:
             for key, text in new_texts.items():
-                # Training transcripts carry their own stress marks: automatic stress stays off.
-                spoken = phonemize(text, auto_stress=False)
+                # Training transcripts carry their own stress marks: automatic stress stays off. They are
+                # taken as written: only the speaker knows how a number was read.
+                spoken = phonemize(text, auto_stress=False, normalize=False)
                 record = {"text_hash": key, "symbols": spoken.symbols, "stress": spoken.stress,
                           "unknown": spoken.unknown}
                 append_record(handle, record, durable=False)

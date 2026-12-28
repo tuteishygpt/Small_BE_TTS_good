@@ -29,5 +29,8 @@ The Belarusian front end in `rust/` is a separate package under LGPL-3.0-only (s
 - belg2p-rs (https://github.com/idegterov/belg2p-rs), LGPL-3.0: the Rust port it is forked from.
 - BelG2P (https://github.com/Belarus/BelG2P), LGPL-3.0: the pronunciation rules.
 - BelVoice (https://github.com/Belarus/BelVoice), LGPL-3.0: stress dictionaries and the StressML model.
+- uholas-tts (https://github.com/molind/uholas-tts), MIT, Copyright (c) 2026 Evgen Bodunov: text
+  normalization (rust/LICENSE-uholas). Its network of genders, rust/data/gender.bin, is made from GrammarDB,
+  UD Belarusian HSE and the Belarusian Wikipedias, CC BY-SA 4.0.
 - GrammarDB (https://github.com/Belarus/GrammarDB), CC BY-SA 4.0: the data in rust/data/dictionary.fst
   and in the stress dictionaries.

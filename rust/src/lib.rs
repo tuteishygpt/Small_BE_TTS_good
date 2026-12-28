@@ -9,6 +9,7 @@ pub mod ipa;
 pub mod normalization;
 pub mod phoneme;
 pub mod rules;
+pub mod spoken;
 pub mod stress;
 pub mod stress_ml;
 pub mod tokens;

@@ -52,6 +52,7 @@ def _speak(args, parser):
 
 def _dub(args, parser):
     import soundfile
+    from .belg2p_backend import normalize_text
     from .checkpoint import load_checkpoint
     from .dub import dub, read_reference
     from .dub_phrases import dub_phrases, split_phrases
@@ -65,8 +66,9 @@ def _dub(args, parser):
         parser.error(f"unknown voice {voice!r}; available: {', '.join(voices)}")
     vocoder = load_checkpoint(args.vocoder, args.device) if args.vocoder else None
     text = args.text if args.text is not None else Path(args.text_file).read_text(encoding="utf-8")
+    text = normalize_text(text)
     try:
-        spoken = [phonemize(phrase) for phrase in (split_phrases(text) if args.phrases else [add_final_mark(text)])]
+        spoken = [phonemize(phrase, normalize=False) for phrase in (split_phrases(text) if args.phrases else [add_final_mark(text)])]
         rate = model.config.sampling_rate_hz
         reference = read_reference(args.reference, rate, args.start, args.end)
         if args.phrases:

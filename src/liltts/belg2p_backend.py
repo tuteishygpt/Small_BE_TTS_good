@@ -25,9 +25,18 @@ def frontend():
     return be_phonemizer.Frontend(read_stress_words())
 
 
-def text_to_belg2p_ipa(text: str) -> str:
+def text_to_belg2p_ipa(text: str, normalize: bool = True) -> str:
     """Belarusian text to IPA in the notation of BelG2P; words without marked stress get it automatically."""
-    return frontend().ipa(text)
+    return frontend().ipa(text, normalize=normalize)
+
+
+def normalize_text(text: str) -> str:
+    """Numbers, dates, units, abbreviations and foreign words written out as they are read.
+
+    ``*word*`` and ``[speed=0.8]...[/speed]`` stay around the same words, lines stay lines. For texts to be
+    spoken; a transcript of a recording must say what the speaker said, see ``needs_normalization``.
+    """
+    return frontend().normalize(text)
 
 
 def needs_normalization(text: str):

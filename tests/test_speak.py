@@ -15,7 +15,7 @@ LONG = "один два три чотири, п'ять шість сім віс�
 
 
 def phonemes(text):
-    return phonemize(text, auto_stress=False)
+    return phonemize(text, auto_stress=False, normalize=False)
 
 
 def steady(**changes):
@@ -194,22 +194,22 @@ def test_reading_speed_tags():
 def test_speed_tags_change_only_the_words_inside():
     model = steady()
     frames = lambda spoken: [int(n) for n in synthesize(model, spoken, "Anna")[1].frame_counts[0]]      # noqa: E731
-    even, _ = speak(model, "один два три чотири", "Anna", auto_stress=False)
-    assert np.array_equal(speak(model, "[speed=1]один два[/speed] три чотири", "Anna", auto_stress=False)[0], even)
+    even, _ = speak(model, "один два три чотири", "Anna", auto_stress=False, normalize=False)
+    assert np.array_equal(speak(model, "[speed=1]один два[/speed] три чотири", "Anna", auto_stress=False, normalize=False)[0], even)
     words = phonemes("один два три чотири.")                                  # speak closes the text with a full stop
     assert frames(words).count(2) == 16 and sum(frames(words)) == 32          # two frames a sound, no pauses
-    slow, spoken = speak(model, "один [speed=0.5]два три[/speed] чотири", "Anna", auto_stress=False)
+    slow, spoken = speak(model, "один [speed=0.5]два три[/speed] чотири", "Anna", auto_stress=False, normalize=False)
     assert spoken[0].ids == words.ids and spoken[0].marks == []
     # "два" and "три" have six sounds: each gets four frames instead of two.
     assert len(slow) - len(even) == 6 * 2 * model.config.frame_shift_samples
-    faster, _ = speak(model, "один [speed=0.5]два три[/speed] чотири", "Anna", auto_stress=False, speed=2.0)
+    faster, _ = speak(model, "один [speed=0.5]два три[/speed] чотири", "Anna", auto_stress=False, normalize=False, speed=2.0)
     assert len(faster) < len(even)                                           # the tag multiplies the speed of the call
     # A tag stays in force across the end of a sentence.
-    two, _ = speak(model, "Один [speed=0.5]два. Три[/speed] чотири.", "Anna", auto_stress=False)
-    plain_two, _ = speak(model, "Один два. Три чотири.", "Anna", auto_stress=False)
+    two, _ = speak(model, "Один [speed=0.5]два. Три[/speed] чотири.", "Anna", auto_stress=False, normalize=False)
+    plain_two, _ = speak(model, "Один два. Три чотири.", "Anna", auto_stress=False, normalize=False)
     assert len(two) - len(plain_two) == 6 * 2 * model.config.frame_shift_samples
     with pytest.raises(ValueError):
-        speak(model, "один [/speed] два", "Anna", auto_stress=False)
+        speak(model, "один [/speed] два", "Anna", auto_stress=False, normalize=False)
 
 
 def test_a_speed_for_every_symbol_of_an_utterance(model):

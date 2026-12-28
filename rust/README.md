@@ -6,7 +6,7 @@
 
 ```bash
 pip install ./rust                      # патрэбны Rust (https://rustup.rs)
-pip install wheels/be_phonemizer-0.2.0-cp310-abi3-win_amd64.whl   # гатовы пакет для Windows, Python 3.10+
+pip install wheels/be_phonemizer-0.4.0-cp310-abi3-win_amd64.whl   # гатовы пакет для Windows, Python 3.10+
 ```
 
 Пакета няма на PyPI, таму `pip install be-phonemizer` не падыдзе.
@@ -21,9 +21,11 @@ f.ipa("Прывітанне, свет")                       # IPA у запі�
 f.needs_normalization("Пяць руб.")               # ("abbreviation", "руб."); None, калі тэкст можна чытаць
 p = f.phonemize("Гэта *вельмі* добра", focus=True)
 p.ids, p.stress, p.focus, p.marks, p.unknown
+f.ipa("У 2024 годзе")                           # лічбы чытаюцца словамі: як f.ipa("У дзве тысячы дваццаць чацвёртым годзе")
+f.ipa("У 2024 годзе", normalize=False)          # тэкст як напісаны, без нармалізацыі
 ```
 
-З каманднага радка (адзін тэкст на радок): `cargo run --release -- ipa < тэксты.txt`. Рэжымы: `ipa`, `stress`, `symbols`, `check`, `strict`.
+З каманднага радка (адзін тэкст на радок): `cargo run --release -- ipa < тэксты.txt`. Рэжымы: `ipa`, `stress`, `symbols`, `normalize`, `check`, `strict`. З `--raw` першыя тры не нармалізуюць тэкст.
 
 ## Адкуль бярэцца націск
 
@@ -37,6 +39,23 @@ p.ids, p.stress, p.focus, p.marks, p.unknown
 
 Слоўнік `StressUsual` не ўключаны, бо ён ставіць націск і на службовыя словы, напрыклад «што».
 Амографы (`му́ка` / `мука́`) па сэнсе не адрозніваюцца: калі націск важны, пастаўце яго ў тэксце.
+
+## Нармалізацыя
+
+`stress`, `ipa` і `phonemize` самі пішуць словамі тое, што пры чытанні гучыць іначай, чым напісана. Паглядзець гэты тэкст можна праз `Frontend.normalize(text)`, выключыць нармалізацыю — праз `normalize=False` (у Rust гэта метады `*_as_written`).
+
+
+- лічбы ў патрэбным склоне і родзе: «каля 15 чалавек» → «каля пятнаццаці чалавек», «2 кнігі» → «дзве кнігі»;
+- даты, гады, стагоддзі, час: «у 2024 годзе», «24.06.2024», «XX ст.», «а 18:30»;
+- адзінкі, грошы, дробы, дыяпазоны: «10 м/с», «1 250,50 руб.», «1/4 шклянкі», «10–12 хв»;
+- скароты, ініцыялы, абрэвіятуры: «вул.», «і г.д.», «ЗША» → «зэшаа́»;
+- лацінку, тэлефоны, адрасы сайтаў: «Wi-Fi» → «вай-фай».
+
+Пазнакі `*слова*` і `[speed=0.8]…[/speed]` застаюцца каля тых самых слоў. Рэжым каманднага радка: `normalize`.
+
+Гэта перанос `web/language/normalize.mjs` з [molind/uholas-tts](https://github.com/molind/uholas-tts) (рэвізія `985cfc5`), код у `src/spoken/`. Функцыя `spoken::read` дае тое самае, што арыгінал, апроч дзвюх правак: скарот пасля злучка не разгортваецца («чорна-бел.»), а ўкраінскія «ї» і «є» чытаюцца як «і» і «е». Род назоўніка падказвае маленькая сетка `data/gender.bin`.
+
+Гэта правілы, а не разуменне тэксту, таму памылкі магчымыя. Для расшыфровак запісаў нармалізацыя не падыходзіць: дыктар мог прачытаць лічбу іначай. Там патрэбныя `needs_normalization` і `normalize=False`.
 
 ## Што не чытаецца без нармалізацыі
 
@@ -77,6 +96,7 @@ cargo test --release
 - [idegterov/belg2p-rs](https://github.com/idegterov/belg2p-rs), рэвізія `ca5a016`, LGPL-3.0: порт правілаў на Rust;
 - [Belarus/BelG2P](https://github.com/Belarus/BelG2P), рэвізія `8196723`, LGPL-3.0, аўтар Алесь Булойчык: правілы вымаўлення;
 - [Belarus/BelVoice](https://github.com/Belarus/BelVoice), LGPL-3.0: слоўнікі націскаў і мадэль StressML;
+- [molind/uholas-tts](https://github.com/molind/uholas-tts), рэвізія `985cfc5`, MIT, аўтар Evgen Bodunov (`LICENSE-uholas`): нармалізацыя тэксту і яе тэсты. Сетка `data/gender.bin` навучана на GrammarDB, UD Belarusian HSE і беларускіх Вікіпедыях, CC BY-SA 4.0;
 - [Belarus/GrammarDB](https://github.com/Belarus/GrammarDB), CC BY-SA 4.0: звесткі ў `data/dictionary.fst` і слоўніках націскаў.
 
 Астатні код праекта застаецца пад Apache-2.0.

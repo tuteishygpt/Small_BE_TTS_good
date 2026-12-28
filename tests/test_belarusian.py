@@ -20,7 +20,7 @@ from liltts.be_ipa_map import (
     phonemize_from_belg2p_ipa,
 )
 from liltts import normalize_llm
-from liltts.belg2p_backend import needs_normalization, text_to_belg2p_ipa
+from liltts.belg2p_backend import needs_normalization, normalize_text, text_to_belg2p_ipa
 from liltts.checkpoint import load_checkpoint, write_container
 from liltts.config import NEURAL, Config, data_config
 from liltts.export import SingleUtterance, export_onnx
@@ -95,6 +95,18 @@ def test_text_that_needs_normalization():
     assert needs_normalization("Пяць руб. за кнігу.") == ("abbreviation", "руб.")
     assert needs_normalization("Ён паехаў у ЗША.") == ("acronym", "ЗША")
     assert needs_normalization("Было 15 чалавек.")[0] == "character"
+
+
+def test_numbers_and_abbreviations_are_read_in_words():
+    assert normalize_text("У 2024 годзе каля 15 чалавек.") == (
+        "У дзве тысячы дваццаць чацвёртым годзе каля пятнаццаці чалавек.")
+    assert normalize_text("*5 руб.*\n[speed=0.8]10:30[/speed]").splitlines()[0] == "*пяць рублёў*"
+    plain = "Звычайны *сказ* з [speed=0.8]тэгам[/speed]."
+    assert normalize_text(plain) == plain
+    for text in ("15 км/г", "24.06.2024", "Wi-Fi", "ЗША", "10 %", "50 °C", "т. зв. «горад»"):
+        assert not phonemize(text).unknown, text
+        assert phonemize(text) == phonemize(normalize_text(text), normalize=False), text
+        assert phonemize(text) != phonemize(text, normalize=False), text
 
 
 def test_gemini_is_called_once_and_bad_answers_are_dropped(tmp_path, monkeypatch):
@@ -215,3 +227,6 @@ def test_be_v2_network_flow_and_onnx_export(tmp_path):
 
     wav, utts = speak(loaded, "Добры дзень! [speed=0.8]Гэта[/speed] праверка.", "FEMALE1", seed=0)
     assert wav.size > 0 and len(utts) == 2 and np.isfinite(wav).all()
+    _, digits = speak(loaded, "[speed=0.8]15 чалавек[/speed]", "FEMALE1", seed=0)
+    _, words = speak(loaded, "[speed=0.8]пятнаццаць чалавек[/speed]", "FEMALE1", seed=0)
+    assert [u.ids for u in digits] == [u.ids for u in words]

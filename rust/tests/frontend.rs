@@ -183,3 +183,80 @@ fn text_that_needs_normalization() {
         assert_eq!((got.name(), shown.as_str()), (reason, piece), "{text}");
     }
 }
+
+/// The tests of uholas-tts, with the network of genders and without it.
+#[test]
+fn normalization_as_in_uholas() {
+    use be_phonemizer::spoken::{read, Gender};
+    for line in include_str!("data/normalize.tsv").lines() {
+        let (written, spoken) = line.split_once('\t').unwrap();
+        assert_eq!(read(written, None), spoken, "{written}");
+        assert_eq!(read(written, Some(Gender::get())), spoken, "{written}");
+    }
+}
+
+#[test]
+fn normalization_keeps_markup() {
+    let f = frontend();
+    for (written, spoken) in [
+        (
+            "У *2024* годзе.",
+            "У *дзве тысячы дваццаць чацвёртым* годзе.",
+        ),
+        (
+            "[speed=0.8]15 чалавек[/speed] і *ЗША*",
+            "[speed=0.8]пятнаццаць чалавек[/speed] і *зэшаа\u{301}*",
+        ),
+        (
+            "5 [speed=0.7]км/г[/speed].",
+            "Пяць кіламетраў [speed=0.7]за гадзіну[/speed].",
+        ),
+        ("*сло*ва і 5 км", "*сло*ва і пяць кіламетраў"),
+        (
+            "за|пла\u{301}ка і 5 км",
+            "за|пла\u{301}ка і пяць кіламетраў",
+        ),
+        ("2*3*4", "два памножыць на тры памножыць на чатыры"),
+        (
+            "*Проста* сказ.\n\n«*Слова*», 1 раз",
+            "*Проста* сказ.\n\n«*Слова*», адзін раз",
+        ),
+        (
+            "Гэта чорна-бел. З Укра\u{457}ны.",
+            "Гэта чорна-бел. З Украіны.",
+        ),
+        ("", ""),
+    ] {
+        assert_eq!(f.normalize(written), spoken, "{written}");
+    }
+}
+
+#[test]
+fn phonemizer_normalizes_by_itself() {
+    let f = frontend();
+    let (written, words) = (
+        "У 2024 годзе каля 15 чалавек",
+        "У дзве тысячы дваццаць чацвёртым годзе каля пятнаццаці чалавек",
+    );
+    assert_eq!(f.ipa(written), f.ipa_as_written(words));
+    assert_eq!(f.stressed(written), f.stressed_as_written(words));
+    let ids = |p: Result<be_phonemizer::frontend::Phonemes, String>| p.unwrap().tokens.ids;
+    assert_eq!(
+        ids(f.phonemize(written, false)),
+        ids(f.phonemize_as_written(words, false))
+    );
+    assert_ne!(
+        ids(f.phonemize_as_written(written, false)),
+        ids(f.phonemize_as_written(words, false))
+    );
+    // Focus and position marks move with the words.
+    let a = f.phonemize("Каля *15* \u{e000}чалавек", true).unwrap();
+    let b = f
+        .phonemize_as_written("Каля *пятнаццаці* \u{e000}чалавек", true)
+        .unwrap();
+    assert!(a.focus.is_some() && a.marks.len() == 1);
+    assert_eq!(
+        (a.tokens.ids, a.focus, a.marks),
+        (b.tokens.ids, b.focus, b.marks)
+    );
+}

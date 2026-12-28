@@ -127,6 +127,10 @@ modal volume get small-be-tts-good /small_be_tts_good/focus/model.json ./model.j
 
 ## Лічбы, скароты і абрэвіятуры
 
+**Пры агучванні** (`app.py`, `liltts speak`, `liltts dub`) яны самі разгортваюцца ў словы: «У 2024 годзе каля 15 чалавек» → «У дзве тысячы дваццаць чацвёртым годзе каля пятнаццаці чалавек». Гэта робіць сам фанемайзер на Rust, таму `phonemize` і `text_to_belg2p_ipa` таксама прымаюць такі тэкст. `app.py` паказвае, як ён прачытаны. Правілы ўзяты з [uholas-tts](https://github.com/molind/uholas-tts) і перанесены на Rust, падрабязнасці ў [rust/README.md](rust/README.md). У Python гэта `normalize_text`, выключыць можна праз `normalize=False`.
+
+**Пры падрыхтоўцы датасэта** нічога не разгортваецца, бо дыктар мог прачытаць іначай (`annotate` бярэ тэкст з `normalize=False`):
+
 Фанемізатар чытае толькі словы. Тэксты накшталт «15 чалавек», «5 руб.», «ЗША» этап `prepare` прапускае і запісвае з прычынай у `needs_normalization.jsonl` на Volume. Праверка (`needs_normalization`) перанесена з BelVoice на Rust.
 
 Іх можа перапісаць словамі Gemini ([normalize_llm.py](src/liltts/normalize_llm.py)), але гэта **выключана**: такія тэксты пойдуць у Google. Каб уключыць, стварыце сакрэт `modal secret create gemini-api-key GEMINI_API_KEY=...` і пастаўце `NORMALIZE_WITH_GEMINI = True` у [train_modal.py](train_modal.py). Адказы захоўваюцца, таму кожны тэкст адпраўляецца адзін раз. Gemini не чуе запісу, таму частку адказаў варта параўнаць з аўдыя.

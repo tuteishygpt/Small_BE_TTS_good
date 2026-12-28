@@ -32,9 +32,18 @@ impl Frontend {
         Ok(Self(inner))
     }
 
-    /// Text with stress marks (U+0301).
-    fn stress(&self, py: Python<'_>, text: &str) -> String {
-        py.detach(|| self.0.stressed(text))
+    /// Text with stress marks (U+0301). Here and below `normalize=False` takes the text as it is written.
+    #[pyo3(signature = (text, normalize = true))]
+    fn stress(&self, py: Python<'_>, text: &str, normalize: bool) -> String {
+        py.detach(|| match normalize {
+            true => self.0.stressed(text),
+            false => self.0.stressed_as_written(text),
+        })
+    }
+
+    /// Numbers, dates, units, abbreviations and foreign words written out as they are read; markup stays.
+    fn normalize(&self, py: Python<'_>, text: &str) -> String {
+        py.detach(|| self.0.normalize(text))
     }
 
     /// Why the text has to be written out in words first: (reason, piece of the text) or None.
@@ -44,16 +53,29 @@ impl Frontend {
     }
 
     /// IPA in the notation of BelG2P.
-    fn ipa(&self, py: Python<'_>, text: &str) -> PyResult<String> {
-        py.detach(|| self.0.ipa(text))
-            .map_err(PyValueError::new_err)
+    #[pyo3(signature = (text, normalize = true))]
+    fn ipa(&self, py: Python<'_>, text: &str, normalize: bool) -> PyResult<String> {
+        py.detach(|| match normalize {
+            true => self.0.ipa(text),
+            false => self.0.ipa_as_written(text),
+        })
+        .map_err(PyValueError::new_err)
     }
 
     /// Symbols for the acoustic model; `focus` turns on `*word*` markup.
-    #[pyo3(signature = (text, focus = false))]
-    fn phonemize(&self, py: Python<'_>, text: &str, focus: bool) -> PyResult<Phonemes> {
+    #[pyo3(signature = (text, focus = false, normalize = true))]
+    fn phonemize(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        focus: bool,
+        normalize: bool,
+    ) -> PyResult<Phonemes> {
         let p = py
-            .detach(|| self.0.phonemize(text, focus))
+            .detach(|| match normalize {
+                true => self.0.phonemize(text, focus),
+                false => self.0.phonemize_as_written(text, focus),
+            })
             .map_err(PyValueError::new_err)?;
         Ok(Phonemes {
             ids: p.tokens.ids,

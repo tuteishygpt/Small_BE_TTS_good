@@ -5,6 +5,7 @@ import re
 import numpy as np
 import torch
 
+from .belg2p_backend import normalize_text
 from .network import SPEED_RANGE, TooManyFrames
 from .text import MARK, UnreadableText, Phonemes, phonemize, phonemize_with_focus
 
@@ -220,17 +221,20 @@ def read_speed_tags(text):
 
 
 def speak(model, text, voice, peak=PEAK, auto_stress=None, seed=0, speed=1.0, focus_strength=None,
-          auto_focus=True, **controls):
+          auto_focus=True, normalize=True, **controls):
     """Text of any length -> (float32 samples, the list of Phonemes spoken).
 
     ``peak=None`` returns the audio as the model made it. ``controls`` are those of ``synthesize``.
     The text may carry speed tags, ``[speed=0.8]slower words[/speed]`` (a tag's factor multiplies
     ``speed`` for the words it encloses, across sentence ends too) and ``*word*`` logical-stress
     markers (when the model has a focus stage). A piece without markers gets its focus words from
-    the model, or none with ``auto_focus=False``.
+    the model, or none with ``auto_focus=False``. Numbers, abbreviations and foreign words are read in
+    words unless ``normalize=False``.
     """
     cap = model.config.symbol_limit - BROWSER_MARGIN
     waves, spoken = [], []
+    if normalize:
+        text = normalize_text(text)
     text, changes = read_speed_tags(text)
 
     def marked(piece, first):
@@ -248,7 +252,7 @@ def speak(model, text, voice, peak=PEAK, auto_stress=None, seed=0, speed=1.0, fo
     def say(piece, first):
         with_marks, factor, later = marked(piece, first) if changes else (piece, 1.0, [])
         try:
-            phonemes, parsed_focus = phonemize_with_focus(with_marks, auto_stress)
+            phonemes, parsed_focus = phonemize_with_focus(with_marks, auto_stress, normalize=False)
         except UnreadableText:
             return
         if len(phonemes) <= cap:

@@ -5,6 +5,7 @@
 ## Прынятыя рашэнні
 - **Базавая архітэктура:** [`skypro1111/liltts`](https://github.com/skypro1111/liltts) **v2** (Apache-2.0).
 - **Фанемізатар:** уласны **Rust `be-phonemizer`** (`./rust`, 106 сімвалаў `BE_SYMBOLS`, Mode B для гемінат `Cː`, выконваецца **адзін раз** на этапе `annotate`).
+- **Нармалізацыя:** фанемайзер `be-phonemizer` 0.4.0 сам разгортвае ў словы лічбы, даты, скароты, абрэвіятуры і лацінку (выключаецца праз `normalize=False`, перанос з `molind/uholas-tts`, MIT). Для датасэта `prepare` такія тэксты па-ранейшаму прапускае (`needs_normalization`), а `annotate` нармалізацыю не ўжывае.
 - **Вакодэр:** кампактны **`Vocos 384×8` з нуля** (`VOCODER_KIND = "384x8"`, `VOCODER_INIT_PRETRAINED = False`).
 - **Датасэты (~30.9 гадзін):**
   - **`MALE1` (`@DonarKir`):** `archivartaunik/kirori250k` (публічны HF рэпазіторый, `audio_part_0001`, ліміт **`--max-male-hours 20`** → **23,602 кліпы, 20.00 г**, ужо `24 kHz mono PCM_16`).

@@ -8,7 +8,7 @@ from pathlib import Path
 import gradio as gr
 import numpy as np
 
-from liltts.belg2p_backend import needs_normalization
+from liltts.belg2p_backend import normalize_text
 from liltts.network import SPEED_RANGE
 from liltts.speak import (
     BROWSER_MARGIN,
@@ -66,6 +66,13 @@ def has_focus(backend: str) -> bool:
     return "focus" in load_onnx()[1]["inputs"] if backend == BACKEND_ONNX else load_torch().has_focus
 
 
+def read_as(text: str, spoken: str, limit: int = 400) -> str:
+    """Як прачытаны тэкст, калі нармалізацыя змяніла ў ім словы."""
+    if spoken.replace("ʼ", "'").split() == text.replace("ʼ", "'").replace("’", "'").split():
+        return ""
+    return f"Прачытана так: «{spoken if len(spoken) <= limit else spoken[:limit] + '…'}»"
+
+
 def speak_onnx(text: str, voice: str, speed: float, pitch_shift: float, pitch_range: float,
                auto_focus: bool = False, focus_strength: float = MARKED_FOCUS_STRENGTH):
     session, meta = load_onnx()
@@ -76,7 +83,7 @@ def speak_onnx(text: str, voice: str, speed: float, pitch_shift: float, pitch_ra
     cap = int(meta["max_tokens"]) - BROWSER_MARGIN
     sample_rate = int(meta["sample_rate"])
 
-    plain_text, changes = read_speed_tags(text)
+    plain_text, changes = read_speed_tags(normalize_text(text))
     waves, spoken = [], []
 
     def marked(piece: str, first: int):
@@ -93,7 +100,7 @@ def speak_onnx(text: str, voice: str, speed: float, pitch_shift: float, pitch_ra
     def say(piece: str, first: int):
         with_marks, factor, later = marked(piece, first) if changes else (piece, 1.0, [])
         try:
-            phonemes, focus = phonemize_with_focus(with_marks)
+            phonemes, focus = phonemize_with_focus(with_marks, normalize=False)
         except UnreadableText:
             return
         if len(phonemes) <= cap:
@@ -152,11 +159,8 @@ def synthesize_ui(text: str, backend: str, voice: str, speed: float, pitch_shift
     except ValueError as err:
         return None, f"Памылка ў тэгах хуткасці: {err}", ""
 
-    norm_issue = needs_normalization(plain_text.replace("*", ""))
-    warning = ""
-    if norm_issue is not None:
-        reason, piece = norm_issue
-        warning = f" | Увага: знайдзена «{piece}» ({reason}) — лічбы, скароты і лацінку лепш пісаць словамі."
+    changed = read_as(text, normalize_text(text))
+    warning = f" | {changed}" if changed else ""
 
     if "*" in plain_text and not has_focus(backend):
         warning += " | Увага: гэтая мадэль не ўмее лагічнага націску, зорачкі ігнаруюцца."
@@ -230,9 +234,9 @@ def dub_ui(reference: str | None, text: str, voice: str, mode: str = DUB_SAME):
 
     t0 = time.perf_counter()
     try:
-        norm_issue = needs_normalization(text)
-        pieces = split_phrases(text) if mode == DUB_PHRASES else [add_final_mark(text)]
-        spoken = [phonemize(piece) for piece in pieces]
+        read = normalize_text(text)
+        pieces = split_phrases(read) if mode == DUB_PHRASES else [add_final_mark(read)]
+        spoken = [phonemize(piece, normalize=False) for piece in pieces]
         model = load_acoustic()
         sr = model.config.sampling_rate_hz
         try:
@@ -273,9 +277,9 @@ def dub_ui(reference: str | None, text: str, voice: str, mode: str = DUB_SAME):
         status += phrase_report(result)
     elif result.doubtful:
         status += "\n\n**Увага:** тэкст дрэнна супадае з запісам. Праверце, ці сказана там менавіта гэта і ці няма шуму."
-    if norm_issue is not None:
-        reason, piece = norm_issue
-        status += f"\n\n**Увага:** знайдзена «{piece}» ({reason}) — лічбы, скароты і лацінку пішыце словамі."
+    changed = read_as(text, read)
+    if changed:
+        status += f"\n\n{changed}"
     return (sr, pcm16), status
 
 
@@ -289,7 +293,7 @@ def build_dub_tab(voices: list[str]) -> None:
     reference_in = gr.Audio(label="Запіс", type="filepath", sources=["upload", "microphone"])
     dub_text_in = gr.Textbox(
         label="Тэкст",
-        placeholder="Тэкст запісу або пераклад, кожная фраза з новага радка (лічбы і скароты пішыце словамі)...",
+        placeholder="Тэкст запісу або пераклад, кожная фраза з новага радка...",
         lines=4,
     )
     dub_voice_in = gr.Radio(choices=voices, value=voices[0], label="Голас")
@@ -321,7 +325,7 @@ def build_demo() -> gr.Blocks:
             with gr.Tab("Сінтэз"):
                 text_in = gr.Textbox(
                     label="Тэкст",
-                    placeholder="Увядзіце беларускі тэкст (лічбы і скароты пішыце словамі)...",
+                    placeholder="Увядзіце беларускі тэкст...",
                     value="Добры дзень! Як вашы справы?",
                     lines=4,
                 )

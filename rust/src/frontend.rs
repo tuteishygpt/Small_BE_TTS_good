@@ -3,6 +3,7 @@ use crate::{
     dictionary::Dictionary,
     engine::{is_letter, word_ranges, Engine},
     normalization::{self, Reason},
+    spoken,
     stress::{Stress, ACUTE},
     stress_ml::is_vowel,
     tokens::{self, Tokens},
@@ -160,13 +161,26 @@ impl Frontend {
         out
     }
 
-    /// The text with a stress mark in every word that carries stress.
+    /// The text as it is read, with a stress mark in every word that carries stress.
     pub fn stressed(&self, text: &str) -> String {
+        self.stressed_as_written(&self.normalize(text))
+    }
+
+    /// [`Self::stressed`] without normalization.
+    pub fn stressed_as_written(&self, text: &str) -> String {
         let text: Vec<_> = text.chars().zip(0..).collect();
         self.add_stress(normalize(&text))
             .iter()
             .map(|x| x.c)
             .collect()
+    }
+
+    /// The text with numbers, dates, units, abbreviations and foreign words written out as they are read.
+    /// `*word*` and `[speed=0.8]...[/speed]` stay around the same words.
+    pub fn normalize(&self, text: &str) -> String {
+        let text: Vec<_> = text.chars().zip(0..).collect();
+        let text: String = normalize(&text).iter().map(|x| x.c).collect();
+        spoken::read_marked(&text, Some(spoken::Gender::get()))
     }
 
     /// Why the text cannot be read as it is written, see [`normalization`].
@@ -180,8 +194,18 @@ impl Frontend {
         self.engine.text(&self.stressed(text))
     }
 
-    /// Symbols of a text. `*` is markup only when `focus` is set.
+    /// [`Self::ipa`] without normalization.
+    pub fn ipa_as_written(&self, text: &str) -> Result<String, String> {
+        self.engine.text(&self.stressed_as_written(text))
+    }
+
+    /// Symbols of a text as it is read. `*` is markup only when `focus` is set.
     pub fn phonemize(&self, text: &str, focus: bool) -> Result<Phonemes, String> {
+        self.phonemize_as_written(&self.normalize(text), focus)
+    }
+
+    /// [`Self::phonemize`] without normalization: for transcripts, which must say what the speaker said.
+    pub fn phonemize_as_written(&self, text: &str, focus: bool) -> Result<Phonemes, String> {
         let mut source: Vec<(char, usize)> = text.chars().zip(0..).collect();
         let mut ranges = Vec::new();
         if focus {
