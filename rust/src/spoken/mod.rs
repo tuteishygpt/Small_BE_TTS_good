@@ -28,9 +28,9 @@ fn foreign() -> &'static Regex {
     re!(r#"[^абвгдеёжзійклмнопрстуўфхцчшыьэюяґ\u0301ʼ'’‘“”„«»"(),.?!:;—… \-]+"#, "iu")
 }
 
-/// Hyphens that are not inside a word.
+/// Hyphens that are not inside a word. Unlike upstream, the first part of "двух- і трохпавярховы" keeps its hyphen.
 fn dash() -> &'static Regex {
-    re!(r"-{2,}|(?<![\p{L}\u0301])-|-(?!\p{L})")
+    re!(r"-{2,}|(?<![\p{L}\u0301])-|-(?!\p{L}|[,)]| (?:і|й|ды|або|альбо|ці|а|ні)(?!\p{L}))")
 }
 
 fn clean(s: &str) -> String {
@@ -197,6 +197,13 @@ pub fn read(source: &str, network: Option<&Gender>) -> String {
     });
     let s = put(re!(r"(?<![\p{L}\p{M}])X(?=\d)"), &s, "ікс ");
     let s = put(re!(r"(?<=[а-яёіў] )i(?= [а-яёіў])", "iu"), &s, "і");
+    // Unlike upstream, a Latin "i" is "і" also at the beginning of a sentence, before a comma and in "сям'i".
+    let s = sub(
+        re!(r#"(?<![\p{L}\p{M}\d.'’\-])(?<![A-Za-z] )[iI](?=,? [«"“(]?(?!курс|клас|ст\.|стаг|паверс)[А-ЯЁІЎа-яёіў])"#),
+        &s,
+        |m| if m.all() == "i" { "і" } else { "І" }.into(),
+    );
+    let s = put(re!(r"(?<=[а-яёіў]['’‘ʼ])i(?!\p{L})", "iu"), &s, "і");
     let s = quantities::quantities(&numeric_text(&catalog_numbers(&quantities::phones(&s))), network);
     let s = words::abbreviations(&words::initials(&s));
     let s = sub(re!(r"wi-fi|e-mail|[a-z]+", "iu"), &s, |m| read_latin(m.all()));
@@ -227,6 +234,8 @@ fn other_letter(c: char) -> Option<String> {
         'Ї' => "І",
         'є' => "е",
         'Є' => "Е",
+        // Other dashes, which upstream drops.
+        '‒' | '―' => "–",
         'ł' => "l",
         'Ł' => "L",
         'ß' => "ss",

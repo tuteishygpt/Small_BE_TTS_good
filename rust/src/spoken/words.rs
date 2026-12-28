@@ -136,6 +136,10 @@ fn abbreviation(m: &Found) -> String {
     };
     let pre = m.before();
     let next = m.after(28);
+    // Unlike upstream, "цвёрдых тэл." is about bodies: a telephone has its number after it.
+    if key == "тэл" && (is(re!(r"^ *(?:[А-ЯЁІЎ]|$)"), next) || pre.ends_with("ых") || pre.ends_with("іх")) {
+        return m.all().into();
+    }
     if key == "д" && is(re!(r"^ +[А-ЯЁІЎ]"), next) {
         return "вёска".into();
     }

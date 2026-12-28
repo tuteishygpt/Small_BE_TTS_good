@@ -181,6 +181,11 @@ fn year(m: &Found) -> String {
 
 /// "XX ст.", "у 5 класе"
 fn century(m: &Found) -> String {
+    // Unlike upstream, "І" that begins a sentence is a conjunction: "І курс, які гэты клан рэалізуе."
+    let first = is(re!(r#"(?:^|[.!?…—–\-])[\s«"“”»(]*$"#), m.left(4));
+    if m.get(1) == "І" && m.opt(2).is_none() && first && is(re!("^(?:клас|курс|паверс)"), m.get(4)) {
+        return m.all().into();
+    }
     let (x, y, label, mut word) = (m.get(1), m.opt(2), m.get(3), m.get(4).to_string());
     let pre = m.before();
     if word.ends_with('.') {
