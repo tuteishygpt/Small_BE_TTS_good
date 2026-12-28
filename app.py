@@ -9,6 +9,7 @@ import gradio as gr
 import numpy as np
 
 from liltts.belg2p_backend import normalize_text
+from liltts.ipa_input import UnknownPhonemes, read_ipa, split_ipa, to_ipa
 from liltts.network import SPEED_RANGE
 from liltts.speak import (
     BROWSER_MARGIN,
@@ -30,12 +31,14 @@ META_PATH = ROOT / "model.json"
 
 BACKEND_ONNX = "ONNX Runtime (model.onnx)"
 BACKEND_TORCH = "PyTorch (checkpoints/inference.pt)"
+INPUT_TEXT, INPUT_IPA = "Тэкст", "Фанемы (IPA)"
 
 EXAMPLES = [
-    ["Добры дзень! Як вашы справы?", "MALE1"],
-    ["Добры дзень! Як вашы справы?", "FEMALE1"],
-    ["Усе людзі нараджаюцца свабоднымі і роўнымі ў сваёй годнасці і правах.", "MALE1"],
-    ["Сёння мы гаворым [speed=0.82]крыху павольней і выразней[/speed], а потым звычайна.", "FEMALE1"],
+    ["Добры дзень! Як вашы справы?", "MALE1", INPUT_TEXT],
+    ["Добры дзень! Як вашы справы?", "FEMALE1", INPUT_TEXT],
+    ["Усе людзі нараджаюцца свабоднымі і роўнымі ў сваёй годнасці і правах.", "MALE1", INPUT_TEXT],
+    ["Сёння мы гаворым [speed=0.82]крыху павольней і выразней[/speed], а потым звычайна.", "FEMALE1", INPUT_TEXT],
+    ["dˈɔbrɨ d͡zʲˈɛnʲ! jak vˈaʂɨ sprˈavɨ?", "MALE1", INPUT_IPA],
 ]
 
 
@@ -73,13 +76,80 @@ def read_as(text: str, spoken: str, limit: int = 400) -> str:
     return f"Прачытана так: «{spoken if len(spoken) <= limit else spoken[:limit] + '…'}»"
 
 
+def run_onnx(phonemes, focus, voice: str, rate, pitch_shift: float, pitch_range: float, auto_focus: bool,
+             focus_strength: float) -> np.ndarray:
+    """Адно выказванне праз ONNX. ``rate`` — хуткасць для кожнага сімвала."""
+    session, meta = load_onnx()
+    further = {}
+    if "focus" in meta["inputs"]:
+        # -1 asks the model to choose the words itself; zeros are a sentence without logical stress.
+        marks = focus if focus is not None else [-1 if auto_focus else 0] * len(phonemes)
+        further["focus"] = np.array([marks], dtype=np.int64)
+        further["focus_strength"] = np.array([focus_strength if focus is not None else 1.0], dtype=np.float32)
+    audio, _ = session.run(
+        None,
+        {
+            **further,
+            "tokens": np.array([phonemes.ids], dtype=np.int64),
+            "stress": np.array([phonemes.stress], dtype=np.int64),
+            "voice": np.array([meta["voices"].index(voice)], dtype=np.int64),
+            "speed": np.array(rate, dtype=np.float32),
+            "pitch_shift": np.array([pitch_shift], dtype=np.float32),
+            "pitch_range": np.array([pitch_range], dtype=np.float32),
+        },
+    )
+    return audio[0].astype(np.float32)
+
+
+def speak_ipa(text: str, backend: str, voice: str, speed: float, pitch_shift: float, pitch_range: float,
+              auto_focus: bool, focus_strength: float):
+    """Агучвае гатовыя фанемы, без нармалізацыі і фанемізатара."""
+    if backend == BACKEND_ONNX:
+        meta = load_onnx()[1]
+        limit, sample_rate = int(meta["max_tokens"]), int(meta["sample_rate"])
+    else:
+        config = load_torch().config
+        limit, sample_rate = config.symbol_limit, config.sampling_rate_hz
+    waves, spoken = [], []
+
+    def say(piece: str):
+        phonemes, focus = read_ipa(piece)
+        if len(phonemes) > limit - BROWSER_MARGIN:
+            if "*" in piece:
+                raise ValueError("сказ з зорачкамі занадта доўгі, падзяліце яго")
+            for part in cut_piece(piece):
+                say(part)
+            return
+        if backend == BACKEND_ONNX:
+            wave = run_onnx(phonemes, focus, voice, [speed] * len(phonemes), pitch_shift, pitch_range,
+                            auto_focus, focus_strength)
+        else:
+            from liltts.speak import synthesize
+
+            model = load_torch()
+            strength = focus_strength if focus is not None else 1.0
+            if not model.has_focus:
+                focus = None
+            elif focus is None and not auto_focus:
+                focus = [0] * len(phonemes)
+            wave, _ = synthesize(model, phonemes, voice, speed=speed, pitch_shift=pitch_shift,
+                                 pitch_range=pitch_range, focus=focus, focus_strength=strength, seed=len(spoken))
+        waves.append(wave)
+        spoken.append(phonemes)
+
+    for sentence in split_ipa(text):
+        say(sentence)
+    if not spoken:
+        raise UnreadableText("няма фанем")
+    return limit_peak(np.concatenate(waves), PEAK), spoken, sample_rate
+
+
 def speak_onnx(text: str, voice: str, speed: float, pitch_shift: float, pitch_range: float,
                auto_focus: bool = False, focus_strength: float = MARKED_FOCUS_STRENGTH):
-    session, meta = load_onnx()
+    meta = load_onnx()[1]
     voices = meta["voices"]
     if voice not in voices:
         raise ValueError(f"Невядомы голас: {voice!r}")
-    voice_id = voices.index(voice)
     cap = int(meta["max_tokens"]) - BROWSER_MARGIN
     sample_rate = int(meta["sample_rate"])
 
@@ -109,25 +179,7 @@ def speak_onnx(text: str, voice: str, speed: float, pitch_shift: float, pitch_ra
             for seg_factor, start, stop in zip([factor] + later, steps, steps[1:]):
                 val = min(max(speed * seg_factor, SPEED_RANGE[0]), SPEED_RANGE[1])
                 rate.extend([val] * (stop - start))
-            further = {}
-            if "focus" in meta["inputs"]:
-                # -1 asks the model to choose the words itself; zeros are a sentence without logical stress.
-                marks = focus if focus is not None else [-1 if auto_focus else 0] * len(phonemes)
-                further["focus"] = np.array([marks], dtype=np.int64)
-                further["focus_strength"] = np.array([focus_strength if focus is not None else 1.0], dtype=np.float32)
-            audio, _ = session.run(
-                None,
-                {
-                    **further,
-                    "tokens": np.array([phonemes.ids], dtype=np.int64),
-                    "stress": np.array([phonemes.stress], dtype=np.int64),
-                    "voice": np.array([voice_id], dtype=np.int64),
-                    "speed": np.array(rate, dtype=np.float32),
-                    "pitch_shift": np.array([pitch_shift], dtype=np.float32),
-                    "pitch_range": np.array([pitch_range], dtype=np.float32),
-                },
-            )
-            waves.append(audio[0].astype(np.float32))
+            waves.append(run_onnx(phonemes, focus, voice, rate, pitch_shift, pitch_range, auto_focus, focus_strength))
             phonemes.marks = []
             spoken.append(phonemes)
             return
@@ -150,16 +202,20 @@ def speak_onnx(text: str, voice: str, speed: float, pitch_shift: float, pitch_ra
 
 
 def synthesize_ui(text: str, backend: str, voice: str, speed: float, pitch_shift: float, pitch_range: float,
-                  auto_focus: bool = False, focus_strength: float = MARKED_FOCUS_STRENGTH):
+                  auto_focus: bool = False, focus_strength: float = MARKED_FOCUS_STRENGTH, kind: str = INPUT_TEXT):
     if not text or not text.strip():
-        return None, "Увядзіце тэкст для агучвання.", ""
+        return None, "Увядзіце тэкст або фанемы для агучвання.", ""
 
     try:
-        plain_text, _ = read_speed_tags(text)
+        plain_text, changes = read_speed_tags(text)
     except ValueError as err:
         return None, f"Памылка ў тэгах хуткасці: {err}", ""
+    if kind == INPUT_IPA and changes:
+        return None, "Тэгі `[speed]` працуюць толькі з тэкстам. Для фанем ёсць паўзунок хуткасці.", ""
+    if kind == INPUT_IPA and text.count("*") % 2:
+        return None, "Адна з зорачак `*` без пары.", ""
 
-    changed = read_as(text, normalize_text(text))
+    changed = read_as(text, normalize_text(text)) if kind == INPUT_TEXT else ""
     warning = f" | {changed}" if changed else ""
 
     if "*" in plain_text and not has_focus(backend):
@@ -167,7 +223,10 @@ def synthesize_ui(text: str, backend: str, voice: str, speed: float, pitch_shift
 
     t0 = time.perf_counter()
     try:
-        if backend == BACKEND_ONNX:
+        if kind == INPUT_IPA:
+            wav, utterances, sr = speak_ipa(text, backend, voice, float(speed), float(pitch_shift), float(pitch_range),
+                                            bool(auto_focus), float(focus_strength))
+        elif backend == BACKEND_ONNX:
             wav, utterances, sr = speak_onnx(text, voice, float(speed), float(pitch_shift), float(pitch_range),
                                              bool(auto_focus), float(focus_strength))
         else:
@@ -186,8 +245,11 @@ def synthesize_ui(text: str, backend: str, voice: str, speed: float, pitch_shift
                 focus_strength=float(focus_strength) if "*" in plain_text else None,
             )
             sr = model.config.sampling_rate_hz
+    except UnknownPhonemes as err:
+        return None, f"Мадэль не ведае такіх сімвалаў: {' '.join(err.characters)}", ""
     except UnreadableText:
-        return None, "Няма чаго агучваць: патрэбны беларускі тэкст літарамі." + warning, ""
+        wanted = "фанемы ў IPA" if kind == INPUT_IPA else "беларускі тэкст літарамі"
+        return None, f"Няма чаго агучваць: патрэбны {wanted}." + warning, ""
     except Exception as err:
         return None, f"Памылка сінтэзу: {err}", ""
 
@@ -195,7 +257,7 @@ def synthesize_ui(text: str, backend: str, voice: str, speed: float, pitch_shift
     duration = len(wav) / sr if sr else 0.0
     rtf = duration / elapsed if elapsed > 0 else 0.0
     pcm16 = (np.clip(wav, -1.0, 1.0) * 32767.0).astype(np.int16)
-    ipa = "\n".join(" ".join(u.symbols) for u in utterances)
+    ipa = "\n".join(to_ipa(u) for u in utterances)
     status = (
         f"Гатова: {duration:.2f} с ({len(utterances)} вык.), "
         f"сінтэз за {elapsed:.2f} с ({rtf:.1f}× хутчэй за рэальны час), {sr} Гц."
@@ -323,6 +385,11 @@ def build_demo() -> gr.Blocks:
 
         with gr.Tabs():
             with gr.Tab("Сінтэз"):
+                kind_in = gr.Radio(
+                    choices=[INPUT_TEXT, INPUT_IPA], value=INPUT_TEXT, label="Што на ўваходзе",
+                    info="Фанемы: ˈ перад націскной галоснай, словы праз прабел, напрыклад dˈɔbrɨ d͡zʲˈɛnʲ! "
+                         "Узор можна скапіяваць з поля «Фанемы (IPA)» пад вынікам.",
+                )
                 text_in = gr.Textbox(
                     label="Тэкст",
                     placeholder="Увядзіце беларускі тэкст...",
@@ -352,16 +419,16 @@ def build_demo() -> gr.Blocks:
                 audio_out = gr.Audio(label="Аўдыя (24 кГц)", type="numpy", format="wav", autoplay=False)
                 status_out = gr.Markdown("")
                 with gr.Accordion("Фанемы (IPA)", open=False):
-                    ipa_out = gr.Textbox(show_label=False, lines=3, interactive=False)
+                    ipa_out = gr.Textbox(show_label=False, lines=3, interactive=False, buttons=["copy"])
 
                 gr.Examples(
                     examples=EXAMPLES,
-                    inputs=[text_in, voice_in],
+                    inputs=[text_in, voice_in, kind_in],
                     label="Прыклады",
                 )
 
                 inputs = [text_in, backend_in, voice_in, speed_in, pitch_shift_in, pitch_range_in,
-                          auto_focus_in, focus_strength_in]
+                          auto_focus_in, focus_strength_in, kind_in]
                 outputs = [audio_out, status_out, ipa_out]
                 btn.click(synthesize_ui, inputs=inputs, outputs=outputs)
                 text_in.submit(synthesize_ui, inputs=inputs, outputs=outputs)
