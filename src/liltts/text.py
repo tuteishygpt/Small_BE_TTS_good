@@ -45,6 +45,8 @@ FRONTEND_IDENTITY = {
     "symbols": list(SYMBOLS),
 }
 AUTO_STRESS_VARIABLE = "LILTTS_AUTO_STRESS"
+# Long consonants that the acoustic model draws out; synthesis gives it two short ones: "t t" in "фрагмент тэксту".
+SPLIT_LONG = {SYMBOL_ID[c + "ː"]: SYMBOL_ID[c] for c in ("t",)}
 
 
 class UnreadableText(ValueError):
@@ -90,7 +92,22 @@ def sentence_words(ids):
     return sentences
 
 
-def _phonemize(text, focus, normalize):
+def split_long_consonants(phones, focus=None):
+    """Write the long consonants of ``SPLIT_LONG`` as two short ones; returns ``(Phonemes, focus)``."""
+    source = [i for i, symbol in enumerate(phones.ids) for _ in range(1 + (symbol in SPLIT_LONG))]
+    ids = [SPLIT_LONG.get(phones.ids[i], phones.ids[i]) for i in source]
+    split = Phonemes(
+        symbols=[SYMBOLS[i] for i in ids],
+        ids=ids,
+        stress=[phones.stress[i] for i in source],
+        unknown=phones.unknown,
+        # A word that begins with a shared consonant begins with the second half of it.
+        marks=[source.index(at) + (phones.ids[at] in SPLIT_LONG) for at in phones.marks],
+    )
+    return split, (None if focus is None else [focus[i] for i in source])
+
+
+def _phonemize(text, focus, normalize, split_long):
     if not isinstance(text, str) or not text.strip():
         raise ValueError("the text must be a non-empty string")
     spoken = frontend().phonemize(text, focus=focus, normalize=normalize)
@@ -103,22 +120,24 @@ def _phonemize(text, focus, normalize):
         unknown=list(spoken.unknown),
         marks=list(spoken.marks),
     )
-    return phones, (None if spoken.focus is None else list(spoken.focus))
+    flags = None if spoken.focus is None else list(spoken.focus)
+    return split_long_consonants(phones, flags) if split_long else (phones, flags)
 
 
-def phonemize(text, auto_stress=None, normalize=True):
+def phonemize(text, auto_stress=None, normalize=True, split_long=False):
     """Convert Belarusian text to ``Phonemes``.
 
     Words with a stress mark (U+0301) keep it, all others get their stress automatically.
     Numbers, abbreviations and foreign words are read in words; ``normalize=False`` takes the text as it is
     written, for transcripts, which must say what the speaker said.
+    ``split_long`` is for synthesis, see ``split_long_consonants``; the training data keep "tː".
     ``Phonemes.marks`` holds, for every ``MARK`` in the text, the symbol where the next word begins.
     """
     del auto_stress  # BelG2P needs lexical stress, so it is always filled in.
-    return _phonemize(text, False, normalize)[0]
+    return _phonemize(text, False, normalize, split_long)[0]
 
 
-def phonemize_with_focus(text, auto_stress=None, normalize=True):
+def phonemize_with_focus(text, auto_stress=None, normalize=True, split_long=False):
     """Phonemise Belarusian text that may contain ``*word*`` logical-stress markup.
 
     Returns ``(Phonemes, focus)`` where ``focus`` is ``None`` when no ``*...*`` markers appear,
@@ -126,4 +145,4 @@ def phonemize_with_focus(text, auto_stress=None, normalize=True):
     starred words. A long consonant shared by two words belongs to both.
     """
     del auto_stress
-    return _phonemize(text, True, normalize)
+    return _phonemize(text, True, normalize, split_long)

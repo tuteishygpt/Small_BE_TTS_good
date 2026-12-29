@@ -109,6 +109,18 @@ def test_numbers_and_abbreviations_are_read_in_words():
         assert phonemize(text) != phonemize(text, normalize=False), text
 
 
+def test_synthesis_gets_two_short_t():
+    for text, symbols in (("фрагмент тэксту", "n t t ɛ"), ("кот трогаў", "ɔ t t r"), ("Дзед так", "ɛ t t a")):
+        long, split = phonemize(text), phonemize(text, split_long=True)
+        assert "tː" in long.symbols and symbols in " ".join(split.symbols)
+        assert len(split.ids) == len(split.symbols) == len(split.stress) == len(long.ids) + 1
+        assert sum(split.stress) == sum(long.stress)
+    assert phonemize(f"кот {MARK}тут", split_long=True).marks == [4]
+    _, focus = phonemize_with_focus("Дзед *так* і не дачакаўся.", split_long=True)
+    assert len(focus) == len(phonemize("Дзед так і не дачакаўся.", split_long=True).ids)
+    assert phonemize("аддаць", split_long=True) == phonemize("аддаць")
+
+
 def test_gemini_is_called_once_and_bad_answers_are_dropped(tmp_path, monkeypatch):
     monkeypatch.delenv(normalize_llm.KEY_VARIABLE, raising=False)
     with pytest.raises(RuntimeError):

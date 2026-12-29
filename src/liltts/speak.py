@@ -113,7 +113,7 @@ def synthesize_text(model, text, voice, auto_stress=None, focus=None, focus_stre
 
     Words wrapped in ``*word*`` override automatic logical stress when ``focus`` is not given.
     """
-    phonemes, parsed_focus = phonemize_with_focus(text, auto_stress)
+    phonemes, parsed_focus = phonemize_with_focus(text, auto_stress, split_long=focus is None)
     if len(phonemes) > model.config.symbol_limit:
         raise ValueError(f"{len(phonemes)} symbols in one utterance, the limit is {model.config.symbol_limit}")
     eff_focus = (parsed_focus if model.has_focus else None) if focus is None else focus
@@ -253,7 +253,7 @@ def speak(model, text, voice, peak=PEAK, auto_stress=None, seed=0, speed=1.0, fo
     def say(piece, first):
         with_marks, factor, later = marked(piece, first) if changes else (piece, 1.0, [])
         try:
-            phonemes, parsed_focus = phonemize_with_focus(with_marks, auto_stress, normalize=False)
+            phonemes, parsed_focus = phonemize_with_focus(with_marks, auto_stress, normalize=False, split_long=True)
         except UnreadableText:
             return
         if len(phonemes) <= cap:

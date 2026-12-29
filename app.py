@@ -257,7 +257,7 @@ def speak_onnx(text: str, backend: str, voice: str, speed: float, pitch_shift: f
     def say(piece: str, first: int):
         with_marks, factor, later = marked(piece, first) if changes else (piece, 1.0, [])
         try:
-            phonemes, focus = phonemize_with_focus(with_marks, normalize=False)
+            phonemes, focus = phonemize_with_focus(with_marks, normalize=False, split_long=True)
         except UnreadableText:
             return
         if len(phonemes) <= cap:
@@ -391,7 +391,7 @@ def dub_ui(reference: str | None, text: str, voice: str, mode: str = DUB_SAME):
     try:
         read = normalize_text(text)
         pieces = split_phrases(read) if mode == DUB_PHRASES else [add_final_mark(read)]
-        spoken = [phonemize(piece, normalize=False) for piece in pieces]
+        spoken = [phonemize(piece, normalize=False, split_long=True) for piece in pieces]
         model = load_acoustic()
         sr = model.config.sampling_rate_hz
         try:

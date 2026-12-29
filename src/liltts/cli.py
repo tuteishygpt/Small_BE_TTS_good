@@ -69,7 +69,7 @@ def _dub(args, parser):
     text = args.text if args.text is not None else Path(args.text_file).read_text(encoding="utf-8")
     text = normalize_text(text)
     try:
-        spoken = [phonemize(phrase, normalize=False) for phrase in (split_phrases(text) if args.phrases else [add_final_mark(text)])]
+        spoken = [phonemize(phrase, normalize=False, split_long=True) for phrase in (split_phrases(text) if args.phrases else [add_final_mark(text)])]
         rate = model.config.sampling_rate_hz
         reference = read_reference(args.reference, rate, args.start, args.end)
         if args.phrases:
