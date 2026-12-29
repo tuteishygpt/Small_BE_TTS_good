@@ -77,6 +77,8 @@ def main():
     parser.add_argument("--milestone-every", type=int, default=50000); parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--init-pretrained", action="store_true",
                         help="initialize vocoder weights from charactr/vocos-mel-24khz (use --kind 512x8)")
+    parser.add_argument("--init", type=Path, help="last.pt of a finished run to start a new one from (new voices): its vocoder, "
+                        "discriminators and optimizers; the steps and the rate begin anew")
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -86,6 +88,8 @@ def main():
               "mel": args.mel, "seed": args.seed}
     if args.init_pretrained:
         recipe["init_pretrained"] = True
+    if args.init:
+        recipe["init"] = True
     corpus = Corpus(args.data)
     feature = MelSpectrogramFeatures(sample_rate=RATE, n_fft=FFT, hop_length=HOP, n_mels=BANDS, padding="center").to(device)
     if args.init_pretrained:
@@ -119,6 +123,13 @@ def main():
     else:
         if any(args.output.glob("vocoder-*.pt")):
             sys.exit("milestones exist but no readable last.pt or prev.pt; refusing to start over on top of them")
+        if args.init:
+            state = torch.load(args.init, map_location=device, weights_only=True)
+            for part, name in ((vocoder, "vocoder"), (periods, "periods"), (resolutions, "resolutions"), (optimizer, "optimizer"),
+                               (critic_optimizer, "critic_optimizer")):
+                part.load_state_dict(state[name])
+            print(json.dumps({"started_from": str(args.init), "its_step": state["step"]}), flush=True)
+            del state
         count = lambda module: sum(p.numel() for p in module.parameters())
         print(json.dumps({"vocoder_parameters": count(vocoder), "critic_parameters": count(periods) + count(resolutions), "recipe": recipe,
                           "train_clips": len(corpus.train), "train_hours": round(float(corpus.cumulative[-1]) / RATE / 3600, 1),

@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from .export import DEFAULT_OPSET
+from .speak import STYLE_STRENGTH
 from .text import AUTO_STRESS_VARIABLE, FRONTEND_NAME, UnreadableText, select_frontend
 
 
@@ -255,7 +256,7 @@ def build_parser():
     speak.add_argument("--voice", help="default: the first voice of the checkpoint")
     speak.add_argument("--list-voices", action="store_true", help="print the voices and exit")
     speak.add_argument("--style", help="style name or weighted mix such as 'angry:0.9,whispers:0.9'")
-    speak.add_argument("--style-strength", type=float, default=1.0)
+    speak.add_argument("--style-strength", type=float, default=STYLE_STRENGTH)
     speak.add_argument("--focus-strength", type=float, default=None,
                        help="strength of logical stress, 0 to 3 (default: 1.0)")
     speak.add_argument("--no-auto-focus", action="store_true",

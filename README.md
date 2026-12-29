@@ -125,6 +125,25 @@ modal volume get small-be-tts-good /small_be_tts_good/focus/model.json ./model.j
 
 У ONNX дадаюцца ўваходы `focus` `[1, tokens]` (1 — сімвалы вылучанага слова, 0 — астатнія, -1 усюды — мадэль выбірае сама) і `focus_strength` `[1]`. У `liltts speak` ёсць `--focus-strength` і `--no-auto-focus`.
 
+### Эмоцыі (галасы pl-pl-tutor-5 і uk-ua-advisor-2)
+
+Давучваецца з `runs/acoustic-focus` (крок 105 000) на гэтых двух галасах датасэта `belarusian-emotional-speech` (22 тэгі эмоцый, нейтральныя фразы ідуць без тэга). Каб мадэль не забыла `MALE1` і `FEMALE1`, `emotion_annotate` дадае па 3 гадзіны іх запісаў. Гатовая мадэль не перазапісваецца: даныя ляжаць у `/small_be_tts_good/emotion`, прагон — у `runs/acoustic-emotion`.
+
+```powershell
+$env:MODAL_TRAIN_GPU='L40S'
+python scripts/upload_emotional_speech.py D:/Projekts/BE_emotional_dataset/dataset   # адразу на Modal, без лакальных копій
+modal run --detach train_modal.py --stage emotion_prepare
+modal run --detach train_modal.py --stage emotion_annotate
+modal run train_modal.py --stage emotion_trial        # 300 крокаў на L40S і H100: хуткасць і кошт; на Volume нічога не піша
+modal run --detach train_modal.py --stage emotion_acoustic
+modal volume get small-be-tts-good /small_be_tts_good/runs/acoustic-emotion/samples ./samples/emotion
+modal run --detach train_modal.py --stage emotion_head      # чысты гук: галава, потым сэмплы ўсёй мадэлі ў runs/head-emotion
+modal run --detach train_modal.py --stage emotion_vocoder     # вакодар на запісах новых галасоў; можна разам з emotion_head
+modal run --detach train_modal.py --stage emotion_generator   # flow і фінальны файнцюн вакодара, сэмплы ў runs/vocoder_gan-emotion
+```
+
+Галава давучваецца з `runs/head-focus`. Без `emotion_generator` гук сіплы і металічны: ранейшыя flow і вакодар не чулі новых галасоў і эмоцый. [scripts/train_tempo.py](scripts/train_tempo.py) пасля гэтага вучыць толькі тэмп і паўзы эмоцый: без гуку і відэакарты, некалькі хвілін на працэсары; калі вынік пакласці ў `runs/acoustic-emotion/inference_tempo.pt`, яго возьме `emotion_generator`; галава, flow і вакодар застаюцца тыя самыя. Звычайная сіла эмоцыі 1,5 (`STYLE_STRENGTH` у [speak.py](src/liltts/speak.py), у `liltts speak` — `--style-strength`): 1 — сярэдняя ў запісах, межы 0–4, пасля 2 магчымыя скажэнні. У ONNX сілу перадае той, хто выклікае мадэль; звычайная запісана ў `model.json`.
+
 ## Лічбы, скароты і абрэвіятуры
 
 **Пры агучванні** (`app.py`, `liltts speak`, `liltts dub`) яны самі разгортваюцца ў словы: «У 2024 годзе каля 15 чалавек» → «У дзве тысячы дваццаць чацвёртым годзе каля пятнаццаці чалавек». Гэта робіць сам фанемайзер на Rust, таму `phonemize` і `text_to_belg2p_ipa` таксама прымаюць такі тэкст. `app.py` паказвае, як ён прачытаны. Правілы ўзяты з [uholas-tts](https://github.com/molind/uholas-tts) і перанесены на Rust, падрабязнасці ў [rust/README.md](rust/README.md). У Python гэта `normalize_text`, выключыць можна праз `normalize=False`.

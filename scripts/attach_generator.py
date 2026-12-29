@@ -41,13 +41,19 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--head", type=Path, help="L1 MelStage state_dict (head.pt)")
     group.add_argument("--flow", type=Path, help="FlowMelStage checkpoint (flow.pt with 'ema' or 'flow' key)")
+    parser.add_argument("--mu", type=Path, help="head.pt to use inside --flow in place of the head it was trained with")
     parser.add_argument("--vocoder", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.mu and not args.flow:
+        parser.error("--mu needs --flow")
     load = lambda path: torch.load(path, map_location="cpu", weights_only=True)
     if args.flow:
         saved = load(args.flow)
         head_state = saved.get("ema", saved.get("flow", saved))
+        if args.mu:
+            head_state = {key: value for key, value in head_state.items() if not key.startswith("mu_stage.")}
+            head_state.update({f"mu_stage.{key}": value for key, value in load(args.mu).items()})
         small = bool(saved.get("small", is_small_flow(head_state)))
         state = attach(read_container(args.model), head_state, load(args.vocoder)["vocoder"], flow=True, flow_small=small)
     else:

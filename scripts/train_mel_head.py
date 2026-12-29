@@ -59,6 +59,7 @@ def main():
     parser.add_argument("--max-batch", type=int, default=32)
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--eval-limit", type=int, default=0)
+    parser.add_argument("--by-voice", action="store_true", help="held-out errors by voice too")
     parser.add_argument("--no-warmup", action="store_true", help="skip preloading all waveforms into RAM")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -112,7 +113,8 @@ def main():
                         fake = vocoder.waveforms(feature(wave).transpose(1, 2))
                         size = min(fake.shape[1], wave.shape[1])
                         values["vocoder"] = float(mel_loss(fake[:, :size], wave[:, :size]))
-                    for group in ("all", kind(data.rows[index]["id"])):
+                    row = data.rows[index]
+                    for group in ("all", kind(row["id"]), *([row["speaker"]] if args.by_voice else [])):
                         for name, value in values.items():
                             total, weight = sums.get((group, name), (0.0, 0))
                             sums[(group, name)] = (total + value, weight + 1)

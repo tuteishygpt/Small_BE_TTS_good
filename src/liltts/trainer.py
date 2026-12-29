@@ -15,7 +15,7 @@ import torch
 from torch.nn.utils import clip_grad_norm_
 
 from .annotate import KNOWN_FRONTENDS
-from .batching import VALIDATION_GROUP, add_data_flags, assemble, open_training_data, training_pool
+from .batching import VALIDATION_GROUP, Prefetcher, add_data_flags, assemble, open_training_data, training_pool
 from .checkpoint import FORMAT_VERSION
 from .config import Config, data_config
 from .critics import Critics, adversarial_loss, critic_loss, feature_matching_loss
@@ -37,7 +37,8 @@ RECIPE_FLAGS = ("frames_per_batch", "batch_rows_limit", "learning_rate", "warmup
 VALIDATION_MONITORS = ("pause_presence_accuracy", "pause_frames_ratio", "pitch_miss_semitones",
                        "pitch_variation_ratio", "loudness_variation_ratio", "voiced_flag_accuracy",
                        "total_frames_ratio", "total_frames_miss", "focus_accuracy")
-ADDED_FREELY = ("voice_names", "style_names", "has_focus_word", "prosody_focus", "voiceless_style_names")
+ADDED_FREELY = ("voice_names", "style_names", "has_focus_word", "prosody_focus", "voiceless_style_names",
+                "style_film")       # its layers start at zero: the model speaks as before until they have learned
 DEADLINE_REREAD_SECONDS = 30.0
 
 
@@ -291,10 +292,11 @@ def write_text_atomically(path, text):
     os.replace(temporary, path)
 
 
-def training_checkpoint(trainer, data):
-    """Everything needed to continue the run, as tensors and plain values."""
+def training_checkpoint(trainer, data, sampler=None):
+    """Everything needed to continue the run, as tensors and plain values. ``sampler`` is the state of the
+    sampler when it is not the present one (a prefetcher lets it run ahead)."""
     state = trainer.state()
-    sampler = data.sampler.state()
+    sampler = data.sampler.state() if sampler is None else sampler
     return {"format_version": FORMAT_VERSION, "config": state["config"],
             "frontend": frontend_fingerprint(),         # the plain fingerprint, not the record of a container
             "annotation": data.train.annotation_fingerprint, "step": state["step"],
@@ -395,8 +397,9 @@ def branch(trainer, data, checkpoint, other_data=False, new_voices_from=None):
         return list(new.get(key, ()))[:len(former)] == former
 
     if rest(old) != rest(new) or not extends("voice_names") or not extends("style_names") \
-            or any(old.get(key, False) and not new.get(key, False) for key in ("has_focus_word", "prosody_focus")):
-        raise ValueError("a new run may only add voices and styles after the existing ones, and the focus stage")
+            or any(old.get(key, False) and not new.get(key, False) for key in ("has_focus_word", "prosody_focus", "style_film")):
+        raise ValueError("a new run may only add voices and styles after the existing ones, the focus stage and "
+                         "the style layers")
 
     stored = checkpoint["model_side_tensors"]
     loaded = load_tolerantly(trainer.side, stored)
@@ -471,6 +474,7 @@ def add_arguments(parser):
     add("--new-voices-from", help="with --start-from: old voice(s) the added voices start from, comma-separated")
     add("--halt-file", help="training saves and exits once this file exists")
     add("--bf16", action="store_true", help="mixed precision on a CUDA device")
+    add("--prefetch", type=int, default=0, help="batches assembled ahead in the background; the run stays the same")
     add("--compile", action="store_true", help="accepted and ignored: nothing is compiled")
     add("--lazy-checks", action="store_true", help="skip the per-step checks that wait for the device")
     add("--max-parameters", type=int, default=5_000_000, help="largest acoustic model that is accepted")
@@ -584,10 +588,14 @@ def main(args, out=None):
         save_atomically(training_checkpoint(trainer, data), numbered(trainer.step))    # the last state without critics
 
     window, window_started = [], time.monotonic()
+    ahead = Prefetcher(data, args.prefetch, trainer.device) if args.prefetch > 0 else None
     while True:
-        examples = data.next_examples()
-        row_frames = [len(example["mel_frames"]) for example in examples]
-        window.append(trainer.update(assemble(examples, trainer.device), row_frames=row_frames))
+        if ahead is None:
+            examples = data.next_examples()
+            batch, row_frames = assemble(examples, trainer.device), [len(example["mel_frames"]) for example in examples]
+        else:
+            batch, row_frames = ahead.next()
+        window.append(trainer.update(batch, row_frames=row_frames))
         step = trainer.step
         halt = time.monotonic() - started >= args.time_limit or step == args.steps or deadline.passed() \
             or (args.halt_file is not None and os.path.exists(args.halt_file))
@@ -613,7 +621,7 @@ def main(args, out=None):
             if save:
                 record.update(validate(trainer.side, data.validation, data.validation_subset,
                                        trainer.recipe["loss_weights"]))
-                checkpoint = training_checkpoint(trainer, data)     # taken after validation drew its numbers
+                checkpoint = training_checkpoint(trainer, data, ahead and ahead.state())     # taken after validation drew its numbers
                 save_atomically(checkpoint, output / "last.pt")
                 save_atomically(inference_container(checkpoint), output / "inference.pt")
                 if keep:
@@ -623,4 +631,6 @@ def main(args, out=None):
             say(record, out)
             window, window_started = [], time.monotonic()
         if halt:
+            if ahead is not None:
+                ahead.close()
             return 0

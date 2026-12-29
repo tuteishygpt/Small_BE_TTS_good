@@ -1,0 +1,4 @@
+{"step": 10000, "held_out_mel": {"FEMALE1": 0.174, "MALE1": 0.1672, "all": 0.1753, "pl-pl-tutor-5": 0.1802, "uk-ua-advisor-2": 0.1717}, "critic": 1.5295, "adversarial": 1.8442, "matching": 2.007, "mel": 0.1798}
+{"step": 20000, "held_out_mel": {"FEMALE1": 0.1611, "MALE1": 0.1565, "all": 0.1657, "pl-pl-tutor-5": 0.1725, "uk-ua-advisor-2": 0.1608}, "critic": 1.4945, "adversarial": 1.8542, "matching": 2.0383, "mel": 0.1711}
+{"step": 30000, "held_out_mel": {"FEMALE1": 0.1543, "MALE1": 0.1534, "all": 0.1611, "pl-pl-tutor-5": 0.1677, "uk-ua-advisor-2": 0.1567}, "critic": 1.4815, "adversarial": 1.8476, "matching": 2.0543, "mel": 0.1654}
+{"step": 40000, "held_out_mel": {"FEMALE1": 0.153, "MALE1": 0.1514, "all": 0.1597, "pl-pl-tutor-5": 0.1663, "uk-ua-advisor-2": 0.1552}, "critic": 1.4971, "adversarial": 1.8344, "matching": 2.0208, "mel": 0.1642}

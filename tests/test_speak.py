@@ -8,7 +8,7 @@ import torch
 from conftest import build
 from liltts import cli
 from liltts.checkpoint import load_checkpoint, write_container
-from liltts.speak import read_speed_tags, speak, synthesize, synthesize_text
+from liltts.speak import STYLE_STRENGTH, read_speed_tags, speak, synthesize, synthesize_text
 from liltts.text import AUTO_STRESS_VARIABLE, SOUNDING_IDS, UnreadableText, phonemize
 
 LONG = "один два три чотири, п'ять шість сім вісім"     # 16 sounds on each side of the comma
@@ -47,7 +47,8 @@ def test_a_voice_may_have_its_own_style(model):
 
     def direct(voice, style):
         ids, stress = torch.tensor([spoken.ids]), torch.tensor([spoken.stress])
-        return model(ids, stress, torch.tensor([len(spoken)]), torch.tensor([voice]), style=torch.tensor([style]))[0][0]
+        return model(ids, stress, torch.tensor([len(spoken)]), torch.tensor([voice]), style=torch.tensor([style]),
+                     style_strength=STYLE_STRENGTH)[0][0]
 
     assert np.array_equal(synthesize(model, spoken, "Anna", style="happy")[0], direct(0, 1).numpy())
     assert np.array_equal(synthesize(model, spoken, "Borys", style="happy")[0], direct(1, 3).numpy())

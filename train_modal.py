@@ -50,6 +50,14 @@ Usage:
     modal run --detach train_modal.py --stage focus_gan
     modal run train_modal.py --stage focus_export
 
+    # Emotions: two new voices with style tags, continued from runs/acoustic-focus. A part of the old
+    # voices is mixed in, so that the model keeps them; the released model is not overwritten (data in /small_be_tts_good/emotion, run acoustic-emotion).
+    python scripts/upload_emotional_speech.py PATH/TO/dataset
+    modal run --detach train_modal.py --stage emotion_prepare
+    modal run --detach train_modal.py --stage emotion_annotate
+    modal run train_modal.py --stage emotion_trial      # some steps on L40S and H100, nothing is kept
+    modal run --detach train_modal.py --stage emotion_acoustic
+
     modal volume get small-be-tts-good /small_be_tts_good/model.onnx ./model.onnx
     modal volume get small-be-tts-good /small_be_tts_good/model.json ./model.json
 """
@@ -98,6 +106,16 @@ NORMALIZE_WITH_GEMINI = False
 FOCUS_LABELS = REPO_ROOT / "data" / "focus" / "focus.json"
 FOCUS_SUFFIX = "-focus"
 FOCUS_OUTPUT = "focus"
+
+# Emotions: the voices and tags come with the data of scripts/upload_emotional_speech.py.
+EMOTION_RUN, EMOTION_BASE_RUN = "acoustic-emotion", "acoustic" + FOCUS_SUFFIX
+EMOTION_HEAD_RUN, EMOTION_BASE_HEAD = "head-emotion", "head-focus"
+EMOTION_FLOW_RUN, EMOTION_VOCODER_RUN, EMOTION_GAN_RUN = "flow-emotion", "vocoder-emotion", "vocoder_gan-emotion"
+EMOTION_VOICES = ("pl-pl-tutor-5", "uk-ua-advisor-2")
+EMOTION_DONORS = "FEMALE1,MALE1"        # the old voice each new one starts from
+EMOTION_OLD_HOURS = 3.0                 # of every old voice, spoken without a tag
+EMOTION_OLD_HELD_OUT = 24               # validation rows of every old voice
+EMOTION_START = 105000                  # the step of runs/acoustic-focus/last.pt
 
 # GPU benchmark (--stage focus_bench). Dollars per hour; the cards as shown by Modal on 2026-12-27,
 # processor and memory from third-party price lists. Measured peak: 20.4 GiB, hence 32 for train_acoustic.
@@ -1491,6 +1509,392 @@ def bench_h100(focus_labels: bytes, steps: int, run_steps: int) -> dict:
     return _bench("H100", focus_labels, steps, run_steps)
 
 
+def _emotion_folder() -> Path:
+    return VOL_WORK / "emotion"
+
+
+def _liltts_prepare(raw: Path, features: Path, config: Path, split: str) -> None:
+    env = _base_env(LOCAL_WORK / "belg2p_cache.jsonl")
+    env.update({name: "1" for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS")})
+    env.update(NUMBA_THREADING_LAYER="workqueue", NUMBA_CACHE_DIR="/tmp/numba_cache", MALLOC_ARENA_MAX="2")
+    for workers in (8, 4, 2, 1):
+        done = subprocess.run(
+            ["python", "-m", "liltts", "prepare", "--inputs", str(raw / f"{split}.jsonl"), "--output", str(features),
+             "--split", split, "--config", str(config), "--workers", str(workers), "--resume"], env=env)
+        if done.returncode == 0:
+            return
+        print(f"prepare {split} (workers={workers}) ended with code {done.returncode}", flush=True)
+    raise RuntimeError(f"liltts prepare failed for {split}")
+
+
+@app.function(image=image, cpu=10, memory=32768, volumes={VOL_MOUNT.as_posix(): vol}, timeout=21600)
+def emotion_prepare() -> None:
+    """Acoustic features of the uploaded recordings -> emotion/features.tar."""
+    source, raw, features = _emotion_folder() / "raw", LOCAL_WORK / "raw", LOCAL_WORK / "features"
+    expected = json.loads((source / "complete.json").read_text(encoding="utf-8"))
+    raw.mkdir(parents=True, exist_ok=True)
+    parts = [source / f"part-{number:02d}.tar" for number in range(expected["parts"])]
+    for part in parts:
+        subprocess.run(["tar", "-xf", str(part), "-C", str(raw)], check=True)
+    for path in list(source.glob("*.json")) + list(source.glob("*.jsonl")):
+        _atomic_copy_file(path, raw / path.name)
+    found = sum(1 for _ in (raw / "audio").glob("*.flac"))
+    if found != expected["recordings"]:
+        raise RuntimeError(f"{found} recordings on the volume, {expected['recordings']} were sent")
+    for split in ("validation", "test", "train"):
+        _liltts_prepare(raw, features, raw / "config.json", split)
+    _save_features_tar(features, _emotion_folder() / "features.tar")
+    vol.commit()
+
+
+def _voice_strengths(data: Path, voices: tuple[str, ...]) -> dict:
+    """Tag strengths, measured inside each voice: the untagged speech of the same voice is their zero."""
+    strengths = {}
+    for voice in voices:
+        own = data / "by_voice" / voice
+        (own / "annotations").mkdir(parents=True, exist_ok=True)
+        for name in ("config.json", "styles.json", "annotations/annotations.json"):
+            shutil.copy2(data / name, own / name)
+        for split in ("train", "validation", "test"):
+            lines = (data / "annotations" / f"{split}.jsonl").read_text(encoding="utf-8").split("\n")
+            (own / "annotations" / f"{split}.jsonl").write_text(
+                "".join(line + "\n" for line in lines if line.strip() and json.loads(line)["speaker"] == voice),
+                encoding="utf-8")
+        subprocess.run(["python", "-u", "/opt/liltts-be/scripts/build_style_strengths.py", "--data", str(own)],
+                       env=_base_env(LOCAL_WORK / "belg2p_cache.jsonl"), check=True)
+        strengths.update(json.loads((own / "strengths.json").read_text(encoding="utf-8")))
+    return strengths
+
+
+def _choose_old_rows(rows: dict, taken: set, hours: float, held_out: int, seed: int = 20261228) -> dict:
+    """{split: some rows of every voice}; ``taken`` are hashes of texts that may not occur a second time."""
+    import random
+
+    config, chosen = _load_config(), {"train": [], "validation": [], "test": []}
+    frames_wanted = hours * 3600 * config["sampling_rate_hz"] / config["frame_shift_samples"]
+    generator = random.Random(seed)
+    for voice in sorted({row["speaker"] for row in rows["train"]}):
+        for split, room in (("train", frames_wanted), ("validation", held_out)):
+            own = sorted((r for r in rows[split] if r["speaker"] == voice and r["text_hash"] not in taken),
+                         key=lambda r: r["id"])
+            generator.shuffle(own)
+            for row in own:
+                if room <= 0:
+                    break
+                chosen[split].append(row)
+                room -= row["frames"] if split == "train" else 1
+    return chosen
+
+
+def _mix_in_old_voices(data: Path) -> None:
+    """Add a part of the first corpus to the annotations of ``data`` and pack its features for the training."""
+    import hashlib
+
+    def read(folder: Path) -> dict:
+        return {split: [json.loads(line) for line in (folder / f"{split}.jsonl").read_text(encoding="utf-8").split("\n")
+                        if line.strip()] for split in ("train", "validation", "test")}
+
+    annotations, old_folder = data / "annotations", VOL_WORK / "annotations"
+    new, status = read(annotations), json.loads((annotations / "annotations.json").read_text(encoding="utf-8"))
+    old_status = json.loads((old_folder / "annotations.json").read_text(encoding="utf-8"))
+    taken = {row["text_hash"] for part in new.values() for row in part}
+    old = _choose_old_rows(read(old_folder), taken, EMOTION_OLD_HOURS, EMOTION_OLD_HELD_OUT)
+    both = [status["fingerprint"], old_status["fingerprint"]]
+    fingerprint = hashlib.sha256(json.dumps(both).encode()).hexdigest()
+    for split in new:
+        (annotations / f"{split}.jsonl").write_text(
+            "".join(json.dumps({**row, "annotation": fingerprint}, ensure_ascii=False) + "\n"
+                    for row in new[split] + old[split]), encoding="utf-8")
+    status.update(identity={"merged": [status["identity"], old_status["identity"]]}, fingerprint=fingerprint,
+                  counts={split: len(new[split]) + len(old[split]) for split in new})
+    (annotations / "annotations.json").write_text(json.dumps(status, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    ids = {row["id"] for part in old.values() for row in part}
+    old_focus = json.loads(_focus_labels_path(EMOTION_BASE_RUN).read_text(encoding="utf-8"))
+    focus = json.loads((data / "focus.json").read_text(encoding="utf-8"))
+    focus.update({key: value for key, value in old_focus.items() if key in ids})
+    (data / "focus.json").write_text(json.dumps(focus), encoding="utf-8")
+
+    work = LOCAL_WORK / "old"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "names.txt").write_text("".join(f"features/{r['path']}\n" for part in old.values() for r in part))
+    subprocess.run(["tar", "-xf", str(FEATURES_TAR), "-C", str(work), "-T", str(work / "names.txt")], check=True)
+    _save_features_tar(work / "features", _emotion_folder() / "features_old.tar")
+
+
+@app.function(image=image, gpu=ANNOTATE_GPU, cpu=8, memory=32768, volumes={VOL_MOUNT.as_posix(): vol}, timeout=21600)
+def emotion_annotate() -> None:
+    """Alignment, focus words and tag strengths -> emotion/data."""
+    from huggingface_hub import snapshot_download
+
+    data, target = LOCAL_WORK / "data", _emotion_folder() / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    snapshot_download("facebook/wav2vec2-lv-60-espeak-cv-ft",       # the aligner itself does not go online
+                      allow_patterns=["*.json", "*.safetensors", "*.bin", "*.txt"])
+    features = _restore_features_tar(_emotion_folder() / "features.tar", LOCAL_WORK)
+    for name in ("config.json", "styles.json"):
+        _atomic_copy_file(_emotion_folder() / "raw" / name, data / name)
+    annotations, aligned = data / "annotations", _emotion_folder() / "aligned"
+    _copy_if_exists(aligned, annotations, "alignment journal")
+    env = _base_env(LOCAL_WORK / "belg2p_cache.jsonl")
+    # The limits of scripts/build_emotion_data.sh: expressive speech aligns less surely than read speech.
+    subprocess.run(
+        ["python", "-m", "liltts", "annotate", "--features", str(features), "--output", str(annotations),
+         "--source-revision", "belarusian-emotional-speech-2voices", "--config", str(data / "config.json"),
+         "--device", "cuda", "--lowest-vowel-voicing", "0", "--longest-sound-frames", "160",
+         "--lowest-symbol-probability", "0.42", "--weak-sound-share-limit", "0.32", "--resume"], env=env, check=True)
+    _copy_if_exists(annotations, aligned, "alignment journal")      # as it is before the old voices are added
+    vol.commit()
+    subprocess.run(["python", "-u", "/opt/liltts-be/scripts/build_focus_labels.py", "--annotations", str(annotations),
+                    "--output", str(data / "focus.json"), "--method", "prominence"], env=env, check=True)
+    (data / "strengths.json").write_text(json.dumps(_voice_strengths(data, EMOTION_VOICES)), encoding="utf-8")
+    _mix_in_old_voices(data)
+    styles = json.loads((data / "styles.json").read_text(encoding="utf-8"))
+    for split in ("train", "validation", "test"):
+        kept: dict = {}
+        for line in (annotations / f"{split}.jsonl").read_text(encoding="utf-8").split("\n"):
+            if line.strip():
+                row = json.loads(line)
+                key = f"{row['speaker']}: {styles.get(row['id'], 'neutral')}"
+                kept[key] = kept.get(key, 0) + 1
+        print(split, sum(kept.values()), json.dumps(dict(sorted(kept.items(), key=lambda item: item[1]))), flush=True)
+    _copy_if_exists(data, target, "emotion data")
+    vol.commit()
+
+
+def _place_emotion_data() -> Path:
+    """Annotations, side files and features of the emotion run, on the disk of the container."""
+    source, data = _emotion_folder() / "data", LOCAL_WORK / "data"
+    if not (source / "strengths.json").exists():
+        raise FileNotFoundError(f"missing {source}; run --stage emotion_annotate first")
+    _copy_if_exists(source, data, "emotion data")
+    features = _restore_features_tar(_emotion_folder() / "features.tar", LOCAL_WORK)
+    _restore_features_tar(_emotion_folder() / "features_old.tar", LOCAL_WORK)       # into the same folder
+    _rewrite_annotation_roots(data / "annotations", features)
+    return data
+
+
+def _train_emotion(steps: int, run_name: str, keep: bool) -> Path:
+    data = _place_emotion_data()
+    local_run, vol_run = LOCAL_WORK / "runs" / run_name, VOL_WORK / "runs" / run_name
+    if keep and (vol_run / "last.pt").exists():
+        _copy_if_exists(vol_run, local_run, run_name)
+    local_run.mkdir(parents=True, exist_ok=True)
+    # The rate halves every 30,000 steps of the total: 1.7e-3 gives 1.5e-4 at step 105,000 and 0.75e-4 at 135,000.
+    command = _acoustic_command(
+        data / "config.json", data / "annotations", local_run, steps, learning_rate=1.7e-3, female_oversample=1,
+        checkpoint_every=2500, milestone_every=5000,
+    ) + ["--styles", str(data / "styles.json"), "--focus", str(data / "focus.json"),
+         "--strengths", str(data / "strengths.json"), "--loss-weights", json.dumps({"loudness_variation": 2}),
+         "--validation-rows", "232", "--prefetch", "4"]
+    if keep:
+        command.append("--lazy-read")
+    else:               # everything is in memory before the first step, as after the first epoch of the long run
+        command[command.index("--report-every") + 1] = "25"
+    if (local_run / "last.pt").exists():
+        command += ["--resume", str(local_run / "last.pt")]
+    else:
+        origin = LOCAL_WORK / "start_from.pt"
+        _atomic_copy_file(VOL_WORK / "runs" / EMOTION_BASE_RUN / "last.pt", origin)
+        command += ["--start-from", str(origin), "--other-data", "--new-voices-from", EMOTION_DONORS]
+    env = _base_env(LOCAL_WORK / "belg2p_cache.jsonl")
+    listen = ["python", "-u", "/opt/liltts-be/scripts/emotion_samples.py", str(local_run / "inference.pt"),
+              str(local_run / "samples"), "--voices", *EMOTION_VOICES]
+    if not keep:
+        subprocess.run(command, env=env, check=True)
+        subprocess.run(listen, env=env, check=True)
+        return local_run
+    with _BackgroundAtomicSync(local_run, vol_run, interval=300.0):
+        subprocess.run(command, env=env, check=True)
+        subprocess.run(listen, env=env, check=True)
+    return vol_run
+
+
+@app.function(image=image, gpu=TRAIN_GPU, cpu=8, memory=32768, volumes={VOL_MOUNT.as_posix(): vol}, timeout=86400)
+def emotion_acoustic(steps: int) -> None:
+    """The acoustic model on the tagged voices and a part of the old ones, then one sample per voice and tag."""
+    print(f"emotion_acoustic finished -> {_train_emotion(steps, EMOTION_RUN, keep=True)}", flush=True)
+
+
+@app.function(image=image, gpu=TRAIN_GPU, cpu=8, memory=65536, volumes={VOL_MOUNT.as_posix(): vol}, timeout=21600)
+def emotion_head(steps: int) -> None:
+    """The mel head on the emotion run, from the head of the released model, then samples of the whole generator.
+
+    The flow and the vocoder are those of the released model: after the focus run they did not need training.
+    """
+    runs = VOL_WORK / "runs"
+    parts = {"acoustic": runs / EMOTION_RUN / "inference.pt", "start": runs / EMOTION_BASE_HEAD / "head.pt",
+             "ceiling": runs / f"vocoder-{VOCODER_KIND}" / "vocoder-0250000.pt",
+             "flow": runs / "flow" / "flow.pt", "vocoder": runs / "vocoder_gan" / "vocoder.pt"}
+    missing = [str(path) for path in parts.values() if not path.exists()]
+    if missing:
+        raise FileNotFoundError(f"missing on the volume: {', '.join(missing)}")
+    data = _place_emotion_data()
+    local = {name: LOCAL_WORK / "parts" / f"{name}.pt" for name in parts}
+    for name, path in parts.items():
+        _atomic_copy_file(path, local[name])
+    local_run, scripts = LOCAL_WORK / "runs" / EMOTION_HEAD_RUN, "/opt/liltts-be/scripts"
+    local_run.mkdir(parents=True, exist_ok=True)
+    env = _base_env(LOCAL_WORK / "belg2p_cache.jsonl")
+    with _BackgroundAtomicSync(local_run, runs / EMOTION_HEAD_RUN, interval=300.0):
+        # Bent pitch, or the head would ignore the pitch and with it the melody of the emotions. All in memory first.
+        subprocess.run(["python", "-u", f"{scripts}/train_mel_head.py", str(local["acoustic"]), str(data), str(local_run),
+                        "--init", str(local["start"]), "--vocoder", str(local["ceiling"]), "--head-prosody", "bent",
+                        "--strengths", str(data / "strengths.json"), "--by-voice", "--batch-frames", "18000",
+                        "--max-batch", "64", "--bf16", "--steps", str(steps), "--workers", "8", "--seed", "42"],
+                       env=env, check=True)
+        subprocess.run(["python", "-u", f"{scripts}/attach_generator.py", "--model", str(local["acoustic"]),
+                        "--flow", str(local["flow"]), "--mu", str(local_run / "head.pt"), "--vocoder", str(local["vocoder"]),
+                        "--output", str(local_run / "inference.pt")], env=env, check=True)
+        subprocess.run(["python", "-u", f"{scripts}/emotion_samples.py", str(local_run / "inference.pt"),
+                        str(local_run / "samples"), "--voices", *EMOTION_VOICES], env=env, check=True)
+    print(f"emotion_head finished -> {runs / EMOTION_HEAD_RUN}", flush=True)
+
+
+@app.function(image=image, gpu=TRAIN_GPU, cpu=8, memory=65536, volumes={VOL_MOUNT.as_posix(): vol}, timeout=21600)
+def emotion_vocoder(steps: int) -> None:
+    """The vocoder of the released model, continued on the recordings of the emotion run: new voices, shouting."""
+    base = VOL_WORK / "runs" / f"vocoder-{VOCODER_KIND}" / "last.pt"
+    if not base.exists():
+        raise FileNotFoundError(f"missing on the volume: {base}")
+    data = _place_emotion_data()
+    voices = json.loads((data / "config.json").read_text(encoding="utf-8"))["voice_names"]
+    corpus = LOCAL_WORK / "vocoder_data"
+    _pack_vocoder_from_features(data / "annotations", LOCAL_WORK / "features", corpus, voices)
+    start = LOCAL_WORK / "parts" / "vocoder_start.pt"
+    _atomic_copy_file(base, start)
+    local_run, vol_run = LOCAL_WORK / "runs" / EMOTION_VOCODER_RUN, VOL_WORK / "runs" / EMOTION_VOCODER_RUN
+    _copy_if_exists(vol_run, local_run, EMOTION_VOCODER_RUN)        # continues a run that was cut short
+    local_run.mkdir(parents=True, exist_ok=True)
+    with _BackgroundAtomicSync(local_run, vol_run, interval=300.0):
+        subprocess.run(["python", "-u", "/opt/liltts-be/scripts/vocoder_train.py", str(corpus), str(local_run), "--kind",
+                        VOCODER_KIND, "--init", str(start), "--steps", str(steps), "--batch", "16", "--lr", "2e-4", "--mrd", "0.1",
+                        "--checkpoint-every", "2000", "--evaluate-every", "10000", "--milestone-every", "20000"],
+                       env=_base_env(LOCAL_WORK / "belg2p_cache.jsonl"), check=True)
+    print(f"emotion_vocoder finished -> {vol_run}", flush=True)
+
+
+@app.function(image=image, gpu=TRAIN_GPU, cpu=8, memory=65536, volumes={VOL_MOUNT.as_posix(): vol}, timeout=28800)
+def emotion_generator(flow_steps: int, gan_steps: int, vocoder_run: str = EMOTION_VOCODER_RUN) -> None:
+    """After ``emotion_head`` and ``emotion_vocoder``: the flow, then the vocoder on what that flow draws, then samples of the whole model.
+
+    Without the second step the vocoder gives the drawn spectrograms a metallic echo. Both are in one call, so that a
+    detached run needs no computer in between. A finished flow is not trained again. With another ``vocoder_run`` to
+    start from (the one of the released model) the result goes to a folder of its own.
+    """
+    import torch
+
+    runs = VOL_WORK / "runs"
+    vocoder = runs / vocoder_run
+    result = EMOTION_GAN_RUN if vocoder_run == EMOTION_VOCODER_RUN else f"{EMOTION_GAN_RUN}-from-{vocoder_run}"
+    milestones = sorted(vocoder.glob("vocoder-*.pt"))
+    tempo = runs / EMOTION_RUN / "inference_tempo.pt"           # of scripts/train_tempo.py, uploaded by hand
+    parts = {"acoustic": tempo if tempo.exists() else runs / EMOTION_RUN / "inference.pt", "head": runs / EMOTION_HEAD_RUN / "head.pt",
+             "start": runs / "flow" / "flow.pt", "vocoder": milestones[-1] if milestones else vocoder / "vocoder-*.pt", "critics": vocoder / "last.pt"}
+    missing = [str(path) for path in parts.values() if not path.exists()]
+    if missing:
+        raise FileNotFoundError(f"missing on the volume: {', '.join(missing)}")
+    print(f"acoustic: {parts['acoustic']}, vocoder: {parts['vocoder']}", flush=True)
+    data = _place_emotion_data()
+    local = {name: LOCAL_WORK / "parts" / f"{name}.pt" for name in parts}
+    for name, path in parts.items():
+        _atomic_copy_file(path, local[name])
+    scripts, env = "/opt/liltts-be/scripts", _base_env(LOCAL_WORK / "belg2p_cache.jsonl")
+    # As in upstream's run_v2.sh, with the strengths; "bent" and "matched" because of the head (scripts/bent_pitch.py).
+    # Everything is read into memory first.
+    common = ["--strengths", str(data / "strengths.json"), "--bf16", "--seed", "42"]
+    flow_run, gan_run = LOCAL_WORK / "runs" / EMOTION_FLOW_RUN, LOCAL_WORK / "runs" / result
+    for folder in (flow_run, gan_run):
+        folder.mkdir(parents=True, exist_ok=True)
+    flow, kept = flow_run / "flow.pt", runs / EMOTION_FLOW_RUN / "flow.pt"
+    if kept.exists() and torch.load(kept, map_location="cpu", weights_only=True)["step"] >= flow_steps:
+        _atomic_copy_file(kept, flow)
+        print(f"flow of {kept} is finished", flush=True)
+    else:
+        with _BackgroundAtomicSync(flow_run, runs / EMOTION_FLOW_RUN, interval=300.0):
+            subprocess.run(["python", "-u", f"{scripts}/train_flow_head.py", str(local["acoustic"]), str(data), str(flow_run),
+                            "--mu", str(local["head"]), "--small", "--init", str(local["start"]), "--head-prosody", "bent",
+                            "--batch-frames", "18000", "--max-batch", "64", "--eval-limit", "226", "--workers", "8",
+                            "--steps", str(flow_steps), *common], env=env, check=True)
+    with _BackgroundAtomicSync(gan_run, runs / result, interval=300.0):
+        subprocess.run(["python", "-u", f"{scripts}/finetune_generator.py", str(local["acoustic"]), str(data), str(gan_run),
+                        "--flow", str(flow), "--flow-steps", "10", "--vocoder", VOCODER_KIND, "--vocoder-init",
+                        str(local["vocoder"]), "--critics", str(local["critics"]), "--head-prosody", "matched",
+                        "--batch-frames", "12000", "--max-batch", "32", "--eval-limit", "226", "--mrd", "0.5", "--ssim", "0",
+                        "--gvar", "0", "--lr", "1e-4", "--steps", str(gan_steps), "--checkpoint-every", "5000",
+                        "--voice", EMOTION_VOICES[1], "--tags", "", "angry", "whispers", "laughing", *common],
+                       env=env, check=True)
+        subprocess.run(["python", "-u", f"{scripts}/attach_generator.py", "--model", str(local["acoustic"]), "--flow", str(flow),
+                        "--vocoder", str(gan_run / "vocoder.pt"), "--output", str(gan_run / "inference.pt")], env=env, check=True)
+        subprocess.run(["python", "-u", f"{scripts}/emotion_samples.py", str(gan_run / "inference.pt"),
+                        str(gan_run / "samples"), "--voices", *EMOTION_VOICES], env=env, check=True)
+    print(f"emotion_generator finished -> {runs / result}", flush=True)
+
+
+@app.function(image=image, cpu=16, memory=65536, volumes={VOL_MOUNT.as_posix(): vol}, timeout=3600)
+def emotion_classify(run_name: str, strengths: tuple[float, ...] = (1.0, 1.5), texts: int = 12) -> None:
+    """Can the tag be told from the sound, in the recordings and in the model's speech? One process per voice and strength."""
+    data = _place_emotion_data()
+    model, output = LOCAL_WORK / "parts" / "classified.pt", VOL_WORK / "eval" / f"classifier-{run_name}"
+    _atomic_copy_file(VOL_WORK / "runs" / run_name / "inference.pt", model)
+    env = {**_base_env(LOCAL_WORK / "belg2p_cache.jsonl"), "OMP_NUM_THREADS": "4", "MKL_NUM_THREADS": "4"}
+    jobs = {}
+    for voice in EMOTION_VOICES:
+        for strength in strengths:
+            name = f"{voice}-x{strength}"
+            log = open(LOCAL_WORK / f"{name}.log", "w+", encoding="utf-8")
+            jobs[name] = log, subprocess.Popen(
+                ["python", "-u", "/opt/liltts-be/scripts/style_classifier.py", "--annotations", str(data / "annotations"),
+                 "--styles", str(data / "styles.json"), "--checkpoint", str(model), "--voice", voice, "--texts", str(texts),
+                 "--strength", str(strength), "--output", str(output / name)] + ["--groups"] * (strength == strengths[0]),
+                env=env, stdout=log, stderr=subprocess.STDOUT)
+    failed = [name for name, (_, job) in jobs.items() if job.wait()]
+    for name, (log, _) in jobs.items():
+        log.seek(0)
+        print(f"== {name}\n{log.read()}", flush=True)
+    vol.commit()
+    if failed:
+        raise RuntimeError(f"failed: {', '.join(failed)}")
+
+
+def _emotion_trial(gpu: str, steps: int, run_steps: int) -> dict:
+    """The command of the real run for some steps, with a validation and samples. Nothing goes to the volume."""
+    import statistics
+
+    metrics = LOCAL_WORK / "runs" / "trial" / "metrics.jsonl"
+    samples: list = []
+    stop = threading.Event()
+    watcher = threading.Thread(target=_watch_gpu, args=(stop, samples, metrics), daemon=True)
+    watcher.start()
+    try:
+        _train_emotion(EMOTION_START + steps, "trial", keep=False)
+    finally:
+        stop.set()
+        watcher.join()
+    records = [json.loads(line) for line in metrics.read_text(encoding="utf-8").splitlines() if line.strip()]
+    speed = statistics.median(r["steps_per_second"] for r in records if r["step"] > EMOTION_START + BENCH_SETTLE)
+    # Counted between the settling steps and the last record, which follows a validation.
+    settling = sum(r["step"] <= EMOTION_START + BENCH_SETTLE for r in records)
+    busy = [load for written, load, _ in samples if settling <= written < len(records) - 1]
+    hours = run_steps / speed / 3600
+    hourly = GPU_PRICES[gpu] + 8 * CPU_CORE_PRICE + 32 * MEMORY_GIB_PRICE
+    return {"gpu": gpu, "steps_per_second": round(speed, 2), "hours": round(hours, 2),
+            "dollars": round(hours * hourly, 2),
+            "gpu_utilisation_percent": round(statistics.mean(busy), 1) if busy else None,
+            "gpu_memory_peak_gib": round(max((used for _, _, used in samples), default=0) / 1024, 1),
+            "last": {key: round(value, 4) for key, value in records[-1].items() if key.startswith(("validation_", "gradient", "loss"))}}
+
+
+@app.function(image=image, gpu="L40S", cpu=8, memory=32768, volumes={VOL_MOUNT.as_posix(): vol.read_only()}, timeout=3600)
+def emotion_trial_l40s(steps: int, run_steps: int) -> dict:
+    return _emotion_trial("L40S", steps, run_steps)
+
+
+@app.function(image=image, gpu="H100", cpu=8, memory=32768, volumes={VOL_MOUNT.as_posix(): vol.read_only()}, timeout=3600)
+def emotion_trial_h100(steps: int, run_steps: int) -> dict:
+    return _emotion_trial("H100", steps, run_steps)
+
+
 @app.local_entrypoint()
 def main(
     stage: str = "prepare",
@@ -1504,13 +1908,19 @@ def main(
     gan_steps: int = 15000,
     focus_steps: int = 105000,
     bench_steps: int = 400,
+    emotion_steps: int = 135000,            # a total: 30,000 more than runs/acoustic-focus
+    trial_steps: int = 300,
+    emotion_vocoder_steps: int = 40000,
+    emotion_vocoder_run: str = EMOTION_VOCODER_RUN,
     focus_vocoder: str = "vocoder_gan",      # the released vocoder keeps the pitch; "vocoder_gan-focus" after focus_gan
     neural: bool = True,
     force_prepare: bool = False,
     force_annotate: bool = False,
 ) -> None:
     valid = ("all", "prepare", "annotate", "train_acoustic", "train_vocoder", "train_head", "train_flow", "finetune_gen", "export",
-             "focus_bench", "focus_acoustic", "focus_samples", "focus_head", "focus_flow", "focus_gan", "focus_export")
+             "focus_bench", "focus_acoustic", "focus_samples", "focus_head", "focus_flow", "focus_gan", "focus_export",
+             "emotion_prepare", "emotion_annotate", "emotion_trial", "emotion_acoustic",
+             "emotion_head", "emotion_vocoder", "emotion_generator", "emotion_classify")
     if stage not in valid:
         raise ValueError(f"Unknown stage {stage!r}; choose from {valid}")
 
@@ -1575,3 +1985,29 @@ def main(
                             head_prosody="matched")
     if stage == "focus_export":
         export.remote(acoustic_run=acoustic, flow_run=flow, gan_run=focus_vocoder, output=FOCUS_OUTPUT)
+
+    # Emotions; "all" does not include these stages.
+    if stage == "emotion_prepare":
+        emotion_prepare.remote()
+    if stage == "emotion_annotate":
+        emotion_annotate.remote()
+    if stage == "emotion_trial":
+        if trial_steps < BENCH_SETTLE + 100:
+            raise ValueError(f"--trial-steps must be at least {BENCH_SETTLE + 100}")
+        calls = [(name, trial.spawn(trial_steps, emotion_steps - EMOTION_START))
+                 for name, trial in (("L40S", emotion_trial_l40s), ("H100", emotion_trial_h100))]
+        for name, call in calls:        # one card that fails must not hide the other's result
+            try:
+                print("TRIAL", json.dumps(call.get()), flush=True)
+            except Exception as error:
+                print("TRIAL", name, "failed:", f"{type(error).__name__}: {error}", flush=True)
+    if stage == "emotion_acoustic":
+        emotion_acoustic.remote(steps=emotion_steps)
+    if stage == "emotion_head":
+        emotion_head.remote(steps=head_steps)
+    if stage == "emotion_classify":
+        emotion_classify.remote(run_name=EMOTION_RUN)
+    if stage == "emotion_vocoder":
+        emotion_vocoder.remote(steps=emotion_vocoder_steps)
+    if stage == "emotion_generator":
+        emotion_generator.remote(flow_steps=flow_steps, gan_steps=gan_steps, vocoder_run=emotion_vocoder_run)

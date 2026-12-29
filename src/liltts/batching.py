@@ -2,6 +2,8 @@
 and the checks and flags with which a trainer opens its data."""
 
 import json
+import queue
+import threading
 from dataclasses import dataclass, field
 
 import torch
@@ -78,6 +80,55 @@ class LengthGroupedSampler:
     def restore(self, state):
         self.generator.set_state(state["generator"])
         self.pending = [list(batch) for batch in state["pending"]]
+
+
+class Prefetcher:
+    """Batches of ``data`` assembled in the background, in exactly the order of its sampler.
+
+    The sampler runs ahead of the training; ``state()`` is its state as of the last batch handed out, so
+    that a checkpoint continues with the batch that would have come next.
+    """
+
+    def __init__(self, data, depth, device):
+        self.data, self.device = data, torch.device(device)
+        self._ready, self._stop = queue.Queue(depth), threading.Event()
+        self._state = data.sampler.state()
+        self._thread = threading.Thread(target=self._work, daemon=True)
+        self._thread.start()
+
+    def _put(self, item):
+        while not self._stop.is_set():
+            try:
+                return self._ready.put(item, timeout=0.2)
+            except queue.Full:
+                pass
+
+    def _work(self):
+        try:
+            while not self._stop.is_set():
+                examples = self.data.next_examples()
+                state = self.data.sampler.state()
+                batch = assemble(examples)
+                if self.device.type == "cuda":
+                    batch = {name: tensor.pin_memory() for name, tensor in batch.items()}
+                self._put((batch, [len(example["mel_frames"]) for example in examples], state))
+        except BaseException as error:      # handed to the training, which must not wait for ever
+            self._put(error)
+
+    def next(self):
+        """(batch on the device, frames of its rows)"""
+        item = self._ready.get()
+        if isinstance(item, BaseException):
+            raise item
+        batch, row_frames, self._state = item
+        return {name: tensor.to(self.device, non_blocking=True) for name, tensor in batch.items()}, row_frames
+
+    def state(self):
+        return self._state
+
+    def close(self):
+        self._stop.set()
+        self._thread.join()
 
 
 def round_robin(voices, limit):

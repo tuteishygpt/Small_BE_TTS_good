@@ -10,6 +10,7 @@ from .network import SPEED_RANGE, TooManyFrames
 from .text import MARK, UnreadableText, Phonemes, phonemize, phonemize_with_focus
 
 PEAK = 0.99
+STYLE_STRENGTH = 1.5            # of a style, unless the caller says otherwise; 1 is the average of the recordings
 MARKED_FOCUS_STRENGTH = 1.0     # of *word* markup, unless the caller says otherwise
 BROWSER_MARGIN = 12     # the browser client keeps this many symbols below the limit; both must cut alike
 
@@ -78,7 +79,7 @@ def _style_tensor(model, style, voice, device):
     return torch.tensor([_style_id(model, style, voice)], dtype=torch.long, device=device)
 
 
-def synthesize(model, phonemes: Phonemes, voice, style=None, style_strength=1.0, speed=1.0, pitch_shift=0.0,
+def synthesize(model, phonemes: Phonemes, voice, style=None, style_strength=STYLE_STRENGTH, speed=1.0, pitch_shift=0.0,
                pitch_range=1.0, focus=None, voiced_vowels=True, seed=0, focus_strength=1.0):
     """One utterance from phonemised text -> (float32 samples, Diagnostics).
 

@@ -10,6 +10,7 @@ from torch import nn
 
 from .network import conditioning, emphasise, focus_speed, frame_counts, scale_pitch_range, style_vector, voice_vowels
 from .sourcefilter import EXTRA_SUBFRAMES, LOG_MAGNITUDE_BOUNDS
+from .speak import STYLE_STRENGTH
 from .text import FRONTEND_IDENTITY, SYMBOLS, frontend_fingerprint
 
 DEFAULT_OPSET = 17
@@ -302,7 +303,8 @@ def metadata(model):
             "max_frames": config.frame_limit, "step": getattr(model, "step", None),
             "frontend": FRONTEND_IDENTITY["phonemizer"], "frontend_fingerprint": frontend_fingerprint(),
             "inputs": list(input_names(model)), "outputs": list(OUTPUT_NAMES), "styles": list(config.style_names),
-            "speed_per_symbol": True}       # the input "speed" takes one value or one for every symbol
+            "speed_per_symbol": True,       # the input "speed" takes one value or one for every symbol
+            **({"style_strength": STYLE_STRENGTH} if model.has_styles else {})}     # the usual value of that input
 
 
 def write_json(path, record):

@@ -1,0 +1,177 @@
+{
+  "frames_per_batch": 20000,
+  "batch_rows_limit": 64,
+  "learning_rate": 0.0017,
+  "warmup_steps": 1000,
+  "rate_half_life": 30000.0,
+  "gradient_limit": 10.0,
+  "adversarial_from": 8000,
+  "adversarial_share": 0.7,
+  "adversarial_fade_in": 3000,
+  "matching_weight": 30.0,
+  "adversarial_factor_limit": 2000.0,
+  "excerpt_samples": 8192,
+  "excerpts_per_row": 2,
+  "recorded_only_steps": 3000,
+  "recorded_fade_steps": 7000,
+  "recorded_share_final": 0.0,
+  "balanced_rows": null,
+  "validation_rows": 232,
+  "seed": 42,
+  "vowels_forced_voiced": true,
+  "bf16": true,
+  "styles": "961d1d39d930a4ae673531828067850a9b7ed76873b06db248286d80a4b3691e",
+  "focus": "78298a9119d4b667b7ce8a3056026eec5f60a5fd671fa6c64548ca39254bd976",
+  "strengths": "4d90c52693db67dc6f62fcb1d9036ca943bdfd04cb98af365bc4c157537b702d",
+  "loss_weights": {
+    "timing": 1.0,
+    "pause_presence": 1.0,
+    "pitch_contour": 2.0,
+    "pitch_variation": 2.0,
+    "voiced_flag": 1.0,
+    "loudness": 1.0,
+    "loudness_variation": 2.0,
+    "auxiliary_mel": 2.0,
+    "spectrum": 2.0,
+    "mel_bands": 10.0
+  },
+  "started_from": {
+    "step": 105000,
+    "recipe": {
+      "frames_per_batch": 20000,
+      "batch_rows_limit": 64,
+      "learning_rate": 0.001,
+      "warmup_steps": 1000,
+      "rate_half_life": 30000.0,
+      "gradient_limit": 10.0,
+      "adversarial_from": 8000,
+      "adversarial_share": 0.7,
+      "adversarial_fade_in": 3000,
+      "matching_weight": 30.0,
+      "adversarial_factor_limit": 2000.0,
+      "excerpt_samples": 8192,
+      "excerpts_per_row": 2,
+      "recorded_only_steps": 3000,
+      "recorded_fade_steps": 7000,
+      "recorded_share_final": 0.0,
+      "balanced_rows": null,
+      "validation_rows": 32,
+      "seed": 42,
+      "vowels_forced_voiced": true,
+      "oversample": {
+        "female1_": 2
+      },
+      "bf16": true,
+      "focus": "6eb783be20a78e9cb243a74891b99584a00cc02b28f600a029164d68e60e1a1f",
+      "loss_weights": {
+        "timing": 1.0,
+        "pause_presence": 1.0,
+        "pitch_contour": 2.0,
+        "pitch_variation": 2.0,
+        "voiced_flag": 1.0,
+        "loudness": 1.0,
+        "loudness_variation": 0.0,
+        "auxiliary_mel": 2.0,
+        "spectrum": 2.0,
+        "mel_bands": 10.0
+      },
+      "started_from": {
+        "step": 85000,
+        "recipe": {
+          "frames_per_batch": 20000,
+          "batch_rows_limit": 64,
+          "learning_rate": 0.0004,
+          "warmup_steps": 1000,
+          "rate_half_life": 30000.0,
+          "gradient_limit": 10.0,
+          "adversarial_from": 8000,
+          "adversarial_share": 0.7,
+          "adversarial_fade_in": 3000,
+          "matching_weight": 30.0,
+          "adversarial_factor_limit": 2000.0,
+          "excerpt_samples": 8192,
+          "excerpts_per_row": 2,
+          "recorded_only_steps": 3000,
+          "recorded_fade_steps": 7000,
+          "recorded_share_final": 0.0,
+          "balanced_rows": null,
+          "validation_rows": 32,
+          "seed": 42,
+          "vowels_forced_voiced": true,
+          "oversample": {
+            "female1_": 2
+          },
+          "bf16": true,
+          "loss_weights": {
+            "timing": 1.0,
+            "pause_presence": 1.0,
+            "pitch_contour": 2.0,
+            "pitch_variation": 2.0,
+            "voiced_flag": 1.0,
+            "loudness": 1.0,
+            "loudness_variation": 0.0,
+            "auxiliary_mel": 2.0,
+            "spectrum": 2.0,
+            "mel_bands": 10.0
+          },
+          "started_from": null
+        },
+        "datasets": [
+          "3bf5a216f7c81fdce104fe97855d8c35e7f63852ba32974b78879a661c9b6db2",
+          "ee7f5304bd98fbf802d5f402d791b98263f76cfa8aca8fe3a12564e455a675f4"
+        ],
+        "loaded": {
+          "grown": [],
+          "new": [
+            "model.prosody_stage.focus_delta.weight",
+            "model.frame_stage.focus_table.weight",
+            "model.focus_stage.mark_table.weight",
+            "model.focus_stage.scorer_hidden.weight",
+            "model.focus_stage.scorer_hidden.bias",
+            "model.focus_stage.scorer_output.weight",
+            "model.focus_stage.scorer_output.bias"
+          ],
+          "dropped": [],
+          "critics": true,
+          "optimizer": false
+        }
+      }
+    },
+    "datasets": [
+      "3bf5a216f7c81fdce104fe97855d8c35e7f63852ba32974b78879a661c9b6db2",
+      "ee7f5304bd98fbf802d5f402d791b98263f76cfa8aca8fe3a12564e455a675f4"
+    ],
+    "loaded": {
+      "grown": [
+        "model.text_stage.voice_table.weight",
+        "model.frame_stage.voice_table.weight",
+        "model.acoustic_stage.voice_table.weight"
+      ],
+      "new": [
+        "model.prosody_stage.style_film.weight",
+        "model.acoustic_stage.style_film.weight",
+        "model.text_stage.style_table.weight",
+        "model.frame_stage.style_table.weight"
+      ],
+      "dropped": [],
+      "new_voices": {
+        "names": [
+          "pl-pl-tutor-5",
+          "uk-ua-advisor-2"
+        ],
+        "from": "FEMALE1,MALE1"
+      },
+      "critics": true,
+      "optimizer": false
+    },
+    "frontend": "91df4f79d18360a54f39e906d9340a06f00b0444e5e56e788b87caeb2bcf4e52",
+    "annotation": "ac3c1e29635e45434ac20d256e1075fba1efb333ffa61ff9fea9da206fcb8412"
+  },
+  "annotation": "17ac5926ff00091acc438f226d9b59768b141a3ff5bf45b9bf3bdcc7e4498c82",
+  "frontend": "91df4f79d18360a54f39e906d9340a06f00b0444e5e56e788b87caeb2bcf4e52",
+  "train_utterances": 15167,
+  "datasets": [
+    "82f5afbbaef468be5dfaa9f7d1e5c1febba19f7627d46a09dae09be6697e811f",
+    "213c8ffc7508e02ba5d4f45d1f73776895391a0f658d5ec1ff34782944fd14d1"
+  ]
+}

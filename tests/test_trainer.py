@@ -94,10 +94,10 @@ def test_flags_and_defaults():
         --excerpts-per-row --recorded-only-steps --recorded-fade-steps --recorded-share-final --balanced-rows
         --oversample --validation-rows --checkpoint-every --milestone-every --report-every --seed --time-limit
         --budget-file --budget-margin --resume --start-from --other-data --styles --focus --strengths
-        --new-voices-from --halt-file --keep-recorded-voicing --lazy-read --bf16 --compile --lazy-checks
+        --new-voices-from --halt-file --keep-recorded-voicing --lazy-read --bf16 --prefetch --compile --lazy-checks
         --max-parameters""".split()
     commands = next(action for action in cli.build_parser()._actions if getattr(action, "choices", None))
-    assert set(commands.choices["train"]._option_string_actions) == set(flags) | {"-h", "--help"} and len(flags) == 47
+    assert set(commands.choices["train"]._option_string_actions) == set(flags) | {"-h", "--help"} and len(flags) == 48
     assert set(commands.choices["container"]._option_string_actions) == {"-h", "--help", "--checkpoint", "--output"}
     assert "--noise-input" in commands.choices["export-onnx"]._option_string_actions
     args = parse()
@@ -111,7 +111,7 @@ def test_flags_and_defaults():
     assert (args.balanced_rows, args.validation_rows, args.checkpoint_every, args.milestone_every,
             args.report_every) == (None, 32, 1000, 10000, 10)
     assert (args.seed, args.time_limit, args.budget_margin, args.max_parameters) == (20261113, 3600, 300, 5000000)
-    assert args.loss_weights == {} and not args.oversample
+    assert args.loss_weights == {} and not args.oversample and args.prefetch == 0
     for name in ("config", "budget_file", "resume", "start_from", "styles", "focus", "strengths", "new_voices_from",
                  "halt_file"):
         assert getattr(args, name) is None

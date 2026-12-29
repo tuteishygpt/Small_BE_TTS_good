@@ -1,5 +1,6 @@
 """Мінімальны лакальны вэб-інтэрфейс для беларускага TTS (Small_BE_TTS_good)."""
 
+import argparse
 import json
 import time
 from functools import lru_cache
@@ -15,6 +16,7 @@ from liltts.speak import (
     BROWSER_MARGIN,
     MARKED_FOCUS_STRENGTH,
     PEAK,
+    STYLE_STRENGTH,
     add_final_mark,
     cut_piece,
     limit_peak,
@@ -25,37 +27,88 @@ from liltts.text import MARK, UnreadableText, phonemize, phonemize_with_focus
 
 ROOT = Path(__file__).resolve().parent
 CHECKPOINT_PATH = ROOT / "checkpoints" / "inference.pt"
+EMOTION_PATH = ROOT / "checkpoints" / "emotion" / "final" / "inference.pt"
+EARLIER_EMOTION_PATH = ROOT / "checkpoints" / "emotion" / "inference.pt"
 ACOUSTIC_PATH = ROOT / "checkpoints" / "acoustic" / "inference.pt"
 ONNX_PATH = ROOT / "model.onnx"
 META_PATH = ROOT / "model.json"
+EMOTION_ONNX_PATH = ROOT / "release" / "emotion-final" / "model.onnx"     # побач ляжыць model.json
 
 BACKEND_ONNX = "ONNX Runtime (model.onnx)"
 BACKEND_TORCH = "PyTorch (checkpoints/inference.pt)"
+BACKEND_EMOTION = "Эмоцыі, фінальная (PyTorch)"
+BACKEND_EMOTION_ONNX = "Эмоцыі, фінальная (ONNX)"
+BACKEND_EARLIER_EMOTION = "Эмоцыі, ранейшая: стары тэмп і вакодар (PyTorch)"
+TORCH_FILES = {BACKEND_EMOTION: EMOTION_PATH, BACKEND_EARLIER_EMOTION: EARLIER_EMOTION_PATH, BACKEND_TORCH: CHECKPOINT_PATH}
+ONNX_FILES = {BACKEND_ONNX: (ONNX_PATH, META_PATH),
+              BACKEND_EMOTION_ONNX: (EMOTION_ONNX_PATH, EMOTION_ONNX_PATH.with_suffix(".json"))}
 INPUT_TEXT, INPUT_IPA = "Тэкст", "Фанемы (IPA)"
 
+STYLE_LABELS = {
+    "angry": "злосць", "annoyed": "раздражненне", "bored": "нуда", "calm": "спакой", "crying": "плач",
+    "curious": "цікаўнасць", "disgusted": "агіда", "embarrassed": "збянтэжанасць", "excited": "узбуджэнне",
+    "happy": "радасць", "laughing": "смех", "pleading": "просьба", "proud": "гонар", "sad": "смутак",
+    "sarcastic": "сарказм", "scared": "страх", "shouting": "крык", "surprised": "здзіўленне",
+    "tender": "пяшчота", "thoughtful": "задуменнасць", "tired": "стома", "whispers": "шэпт",
+}
+
+PL, UK = "pl-pl-tutor-5", "uk-ua-advisor-2"
+# Тэкст, голас, від уводу, эмоцыя ("" — без эмоцыі).
 EXAMPLES = [
-    ["Добры дзень! Як вашы справы?", "MALE1", INPUT_TEXT],
-    ["Добры дзень! Як вашы справы?", "FEMALE1", INPUT_TEXT],
-    ["Усе людзі нараджаюцца свабоднымі і роўнымі ў сваёй годнасці і правах.", "MALE1", INPUT_TEXT],
-    ["Сёння мы гаворым [speed=0.82]крыху павольней і выразней[/speed], а потым звычайна.", "FEMALE1", INPUT_TEXT],
-    ["dˈɔbrɨ d͡zʲˈɛnʲ! jak vˈaʂɨ sprˈavɨ?", "MALE1", INPUT_IPA],
+    ["Добры дзень! Як вашы справы?", "MALE1", INPUT_TEXT, ""],
+    ["Усе людзі нараджаюцца свабоднымі і роўнымі ў сваёй годнасці і правах.", "FEMALE1", INPUT_TEXT, ""],
+    ["Сёння мы гаворым [speed=0.82]крыху павольней і выразней[/speed], а потым звычайна.", "FEMALE1", INPUT_TEXT, ""],
+    ["dˈɔbrɨ d͡zʲˈɛnʲ! jak vˈaʂɨ sprˈavɨ?", "MALE1", INPUT_IPA, ""],
+    ["Нарэшце лета! Заўтра мы ўсёй сям'ёй едзем на возера.", PL, INPUT_TEXT, "happy"],
+    ["Уяўляеш, мы выйгралі! Я дагэтуль не магу паверыць!", UK, INPUT_TEXT, "excited"],
+    ["Колькі разоў я прасіла не чапаць мае рэчы!", PL, INPUT_TEXT, "angry"],
+    ["Зноў гэты аўтобус спазняецца. Ну колькі можна чакаць?", UK, INPUT_TEXT, "annoyed"],
+    ["Стой! Не хадзі туды! Там небяспечна!", UK, INPUT_TEXT, "shouting"],
+    ["Ты чуў? Там нехта ходзіць. Давай хутчэй пойдзем адсюль.", PL, INPUT_TEXT, "scared"],
+    ["Дзед так і не дачакаўся вясны. Хата цяпер стаіць пустая.", PL, INPUT_TEXT, "sad"],
+    ["Я больш не магу. Чаму ўсё скончылася менавіта так?", UK, INPUT_TEXT, "crying"],
+    ["Ой, не магу, ты бачыў яго твар, калі ён адчыніў дзверы?", UK, INPUT_TEXT, "laughing"],
+    ["Няўжо гэта ты? Я цябе зусім не пазнаў!", UK, INPUT_TEXT, "surprised"],
+    ["Цікава, а што будзе, калі націснуць на гэтую кнопку?", PL, INPUT_TEXT, "curious"],
+    ["Ну вядома, ты ж у нас самы разумны.", PL, INPUT_TEXT, "sarcastic"],
+    ["Калі ласка, застанься яшчэ хоць на адзін дзень.", UK, INPUT_TEXT, "pleading"],
+    ["Спі, маё сонейка. Я побач, усё добра.", UK, INPUT_TEXT, "tender"],
+    ["Гэта мая дачка. Яна сама напісала гэтую кнігу.", PL, INPUT_TEXT, "proud"],
+    ["Цішэй, малы толькі заснуў. Пагаворым на кухні.", UK, INPUT_TEXT, "whispers"],
+    ["Цэлы дзень на нагах. Зараз бы проста легчы і нічога не рабіць.", PL, INPUT_TEXT, "tired"],
+    ["Прабачце, я, здаецца, пераблытала дзверы.", PL, INPUT_TEXT, "embarrassed"],
+    ["Нічога страшнага. Сядзем, пап'ём гарбаты і ўсё вырашым.", UK, INPUT_TEXT, "calm"],
+    ["Зноў той самы фільм. Можа, лепш проста пойдзем дадому?", PL, INPUT_TEXT, "bored"],
+    ["Фу, што гэта за пах? Выкіньце гэта неадкладна!", UK, INPUT_TEXT, "disgusted"],
+    ["Ведаеш, а можа, ён меў рацыю. Трэба яшчэ раз усё абдумаць.", PL, INPUT_TEXT, "thoughtful"],
 ]
 
 
-@lru_cache(maxsize=1)
-def load_onnx():
+def has_onnx(backend: str) -> bool:
+    return all(path.exists() for path in ONNX_FILES[backend])
+
+
+def backends_here() -> list[str]:
+    """Рухавікі, файлы якіх ёсць на дыску; першы адкрываецца адразу."""
+    order = (BACKEND_EMOTION, BACKEND_EMOTION_ONNX, BACKEND_EARLIER_EMOTION, BACKEND_ONNX, BACKEND_TORCH)
+    return [name for name in order if (has_onnx(name) if name in ONNX_FILES else TORCH_FILES[name].exists())]
+
+
+@lru_cache(maxsize=2)
+def load_onnx(backend: str):
     import onnxruntime as ort
 
-    meta = json.loads(META_PATH.read_text(encoding="utf-8"))
-    session = ort.InferenceSession(str(ONNX_PATH), providers=["CPUExecutionProvider"])
+    onnx_path, meta_path = ONNX_FILES[backend]
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     return session, meta
 
 
-@lru_cache(maxsize=1)
-def load_torch():
+@lru_cache(maxsize=3)
+def load_torch(backend: str = BACKEND_TORCH):
     from liltts.checkpoint import load_checkpoint
 
-    return load_checkpoint(str(CHECKPOINT_PATH), device="cpu")
+    return load_checkpoint(str(TORCH_FILES[backend]), device="cpu")
 
 
 @lru_cache(maxsize=1)
@@ -66,7 +119,33 @@ def load_acoustic():
 
 
 def has_focus(backend: str) -> bool:
-    return "focus" in load_onnx()[1]["inputs"] if backend == BACKEND_ONNX else load_torch().has_focus
+    return "focus" in load_onnx(backend)[1]["inputs"] if backend in ONNX_FILES else load_torch(backend).has_focus
+
+
+def voices_of(backend: str) -> list[str]:
+    return list(load_onnx(backend)[1]["voices"] if backend in ONNX_FILES else load_torch(backend).config.voice_names)
+
+
+def styles_of(backend: str) -> list[tuple[str, str]]:
+    """Эмоцыі мадэлі для спіса: (подпіс, назва). Пустая назва — без эмоцыі."""
+    names = load_onnx(backend)[1].get("styles", ()) if backend in ONNX_FILES else load_torch(backend).config.style_names
+    return [("без эмоцыі", "")] + [(f"{STYLE_LABELS[name]} ({name})" if name in STYLE_LABELS else name, name)
+                                   for name in names]
+
+
+def switch_backend(backend: str, voice: str, style: str):
+    """Галасы і эмоцыі абранага рухавіка; ранейшы выбар застаецца, калі ён там ёсць."""
+    voices, styles = voices_of(backend), styles_of(backend)
+    return (gr.update(choices=voices, value=voice if voice in voices else voices[0]),
+            gr.update(choices=styles, value=style if style in [name for _, name in styles] else ""),
+            gr.update(visible=len(styles) > 1))
+
+
+def engine_for_example(backend: str, voice: str):
+    """Рухавік для прыкладу: калі абраны не мае гэтага голасу, бярэцца першы, які мае."""
+    if voice in voices_of(backend):
+        return gr.update()
+    return next((name for name in backends_here() if voice in voices_of(name)), gr.update())
 
 
 def read_as(text: str, spoken: str, limit: int = 400) -> str:
@@ -76,16 +155,21 @@ def read_as(text: str, spoken: str, limit: int = 400) -> str:
     return f"Прачытана так: «{spoken if len(spoken) <= limit else spoken[:limit] + '…'}»"
 
 
-def run_onnx(phonemes, focus, voice: str, rate, pitch_shift: float, pitch_range: float, auto_focus: bool,
-             focus_strength: float) -> np.ndarray:
+def run_onnx(backend: str, phonemes, focus, voice: str, rate, pitch_shift: float, pitch_range: float, auto_focus: bool,
+             focus_strength: float, style: str | None = None, style_strength: float = STYLE_STRENGTH) -> np.ndarray:
     """Адно выказванне праз ONNX. ``rate`` — хуткасць для кожнага сімвала."""
-    session, meta = load_onnx()
+    session, meta = load_onnx(backend)
     further = {}
     if "focus" in meta["inputs"]:
         # -1 asks the model to choose the words itself; zeros are a sentence without logical stress.
         marks = focus if focus is not None else [-1 if auto_focus else 0] * len(phonemes)
         further["focus"] = np.array([marks], dtype=np.int64)
         further["focus_strength"] = np.array([focus_strength if focus is not None else 1.0], dtype=np.float32)
+    if "style" in meta["inputs"]:
+        # 0 is speech without an emotion; zero weights leave the choice to the id.
+        further["style"] = np.array([meta["styles"].index(style) + 1 if style else 0], dtype=np.int64)
+        further["style_strength"] = np.array([style_strength], dtype=np.float32)
+        further["style_weights"] = np.zeros((1, len(meta["styles"]) + 1), dtype=np.float32)
     audio, _ = session.run(
         None,
         {
@@ -102,13 +186,14 @@ def run_onnx(phonemes, focus, voice: str, rate, pitch_shift: float, pitch_range:
 
 
 def speak_ipa(text: str, backend: str, voice: str, speed: float, pitch_shift: float, pitch_range: float,
-              auto_focus: bool, focus_strength: float):
+              auto_focus: bool, focus_strength: float, style: str | None = None,
+              style_strength: float = STYLE_STRENGTH):
     """Агучвае гатовыя фанемы, без нармалізацыі і фанемізатара."""
-    if backend == BACKEND_ONNX:
-        meta = load_onnx()[1]
+    if backend in ONNX_FILES:
+        meta = load_onnx(backend)[1]
         limit, sample_rate = int(meta["max_tokens"]), int(meta["sample_rate"])
     else:
-        config = load_torch().config
+        config = load_torch(backend).config
         limit, sample_rate = config.symbol_limit, config.sampling_rate_hz
     waves, spoken = [], []
 
@@ -120,20 +205,21 @@ def speak_ipa(text: str, backend: str, voice: str, speed: float, pitch_shift: fl
             for part in cut_piece(piece):
                 say(part)
             return
-        if backend == BACKEND_ONNX:
-            wave = run_onnx(phonemes, focus, voice, [speed] * len(phonemes), pitch_shift, pitch_range,
-                            auto_focus, focus_strength)
+        if backend in ONNX_FILES:
+            wave = run_onnx(backend, phonemes, focus, voice, [speed] * len(phonemes), pitch_shift, pitch_range,
+                            auto_focus, focus_strength, style, style_strength)
         else:
             from liltts.speak import synthesize
 
-            model = load_torch()
+            model = load_torch(backend)
             strength = focus_strength if focus is not None else 1.0
             if not model.has_focus:
                 focus = None
             elif focus is None and not auto_focus:
                 focus = [0] * len(phonemes)
             wave, _ = synthesize(model, phonemes, voice, speed=speed, pitch_shift=pitch_shift,
-                                 pitch_range=pitch_range, focus=focus, focus_strength=strength, seed=len(spoken))
+                                 pitch_range=pitch_range, focus=focus, focus_strength=strength, seed=len(spoken),
+                                 style=style, style_strength=style_strength)
         waves.append(wave)
         spoken.append(phonemes)
 
@@ -144,9 +230,10 @@ def speak_ipa(text: str, backend: str, voice: str, speed: float, pitch_shift: fl
     return limit_peak(np.concatenate(waves), PEAK), spoken, sample_rate
 
 
-def speak_onnx(text: str, voice: str, speed: float, pitch_shift: float, pitch_range: float,
-               auto_focus: bool = False, focus_strength: float = MARKED_FOCUS_STRENGTH):
-    meta = load_onnx()[1]
+def speak_onnx(text: str, backend: str, voice: str, speed: float, pitch_shift: float, pitch_range: float,
+               auto_focus: bool = False, focus_strength: float = MARKED_FOCUS_STRENGTH, style: str | None = None,
+               style_strength: float = STYLE_STRENGTH):
+    meta = load_onnx(backend)[1]
     voices = meta["voices"]
     if voice not in voices:
         raise ValueError(f"Невядомы голас: {voice!r}")
@@ -179,7 +266,8 @@ def speak_onnx(text: str, voice: str, speed: float, pitch_shift: float, pitch_ra
             for seg_factor, start, stop in zip([factor] + later, steps, steps[1:]):
                 val = min(max(speed * seg_factor, SPEED_RANGE[0]), SPEED_RANGE[1])
                 rate.extend([val] * (stop - start))
-            waves.append(run_onnx(phonemes, focus, voice, rate, pitch_shift, pitch_range, auto_focus, focus_strength))
+            waves.append(run_onnx(backend, phonemes, focus, voice, rate, pitch_shift, pitch_range, auto_focus,
+                                  focus_strength, style, style_strength))
             phonemes.marks = []
             spoken.append(phonemes)
             return
@@ -202,7 +290,8 @@ def speak_onnx(text: str, voice: str, speed: float, pitch_shift: float, pitch_ra
 
 
 def synthesize_ui(text: str, backend: str, voice: str, speed: float, pitch_shift: float, pitch_range: float,
-                  auto_focus: bool = False, focus_strength: float = MARKED_FOCUS_STRENGTH, kind: str = INPUT_TEXT):
+                  auto_focus: bool = False, focus_strength: float = MARKED_FOCUS_STRENGTH, kind: str = INPUT_TEXT,
+                  style: str = "", style_strength: float = STYLE_STRENGTH):
     if not text or not text.strip():
         return None, "Увядзіце тэкст або фанемы для агучвання.", ""
 
@@ -225,14 +314,16 @@ def synthesize_ui(text: str, backend: str, voice: str, speed: float, pitch_shift
     try:
         if kind == INPUT_IPA:
             wav, utterances, sr = speak_ipa(text, backend, voice, float(speed), float(pitch_shift), float(pitch_range),
-                                            bool(auto_focus), float(focus_strength))
-        elif backend == BACKEND_ONNX:
-            wav, utterances, sr = speak_onnx(text, voice, float(speed), float(pitch_shift), float(pitch_range),
-                                             bool(auto_focus), float(focus_strength))
+                                            bool(auto_focus), float(focus_strength), style or None,
+                                            float(style_strength))
+        elif backend in ONNX_FILES:
+            wav, utterances, sr = speak_onnx(text, backend, voice, float(speed), float(pitch_shift), float(pitch_range),
+                                             bool(auto_focus), float(focus_strength), style or None,
+                                             float(style_strength))
         else:
             from liltts.speak import speak
 
-            model = load_torch()
+            model = load_torch(backend)
             wav, utterances = speak(
                 model,
                 text,
@@ -243,6 +334,8 @@ def synthesize_ui(text: str, backend: str, voice: str, speed: float, pitch_shift
                 pitch_range=float(pitch_range),
                 auto_focus=bool(auto_focus),
                 focus_strength=float(focus_strength) if "*" in plain_text else None,
+                style=style or None,
+                style_strength=float(style_strength),
             )
             sr = model.config.sampling_rate_hz
     except UnknownPhonemes as err:
@@ -360,21 +453,18 @@ def build_dub_tab(voices: list[str]) -> None:
     )
     dub_voice_in = gr.Radio(choices=voices, value=voices[0], label="Голас")
     dub_btn = gr.Button("Агучыць з прасодыяй запісу", variant="primary")
-    dub_audio_out = gr.Audio(label="Вынік (24 кГц)", type="numpy", format="wav", autoplay=False, interactive=False)
+    dub_audio_out = gr.Audio(label="Вынік (24 кГц)", type="numpy", format="wav", autoplay=True, interactive=False)
     dub_status_out = gr.Markdown("")
     dub_btn.click(dub_ui, inputs=[reference_in, dub_text_in, dub_voice_in, dub_mode_in], outputs=[dub_audio_out, dub_status_out])
 
 
 def build_demo() -> gr.Blocks:
-    backends = []
-    if ONNX_PATH.exists() and META_PATH.exists():
-        backends.append(BACKEND_ONNX)
-    if CHECKPOINT_PATH.exists():
-        backends.append(BACKEND_TORCH)
+    backends = backends_here()
     if not backends:
         raise FileNotFoundError("Не знойдзены model.onnx/model.json і checkpoints/inference.pt")
 
     voices = json.loads(META_PATH.read_text(encoding="utf-8"))["voices"] if META_PATH.exists() else ["MALE1", "FEMALE1"]
+    first_voices, first_styles = voices_of(backends[0]), styles_of(backends[0])
 
     with gr.Blocks(title="Беларускі TTS — Small_BE_TTS_good") as demo:
         gr.Markdown(
@@ -398,8 +488,15 @@ def build_demo() -> gr.Blocks:
                 )
 
                 with gr.Row():
-                    voice_in = gr.Radio(choices=voices, value=voices[0], label="Голас")
+                    voice_in = gr.Radio(choices=first_voices, value=first_voices[-1] if len(first_styles) > 1 else first_voices[0],
+                                        label="Голас")
                     backend_in = gr.Dropdown(choices=backends, value=backends[0], label="Рухавік")
+
+                with gr.Row(visible=len(first_styles) > 1) as style_row:
+                    style_in = gr.Dropdown(choices=first_styles, value="", label="Эмоцыя",
+                                           info="Мадэль вучылася эмоцыям на галасах pl-pl-tutor-5 і uk-ua-advisor-2")
+                    style_strength_in = gr.Slider(0.0, 4.0, value=STYLE_STRENGTH, step=0.1, label="Сіла эмоцыі",
+                                                  info="1 — як у запісах; пасля 2 магчымыя скажэнні")
 
                 with gr.Row():
                     speed_in = gr.Slider(0.5, 2.0, value=1.0, step=0.05, label="Хуткасць")
@@ -416,20 +513,25 @@ def build_demo() -> gr.Blocks:
                                                 info="Без зорачак мадэль сама выбера слова ў сказе")
 
                 btn = gr.Button("Агучыць", variant="primary")
-                audio_out = gr.Audio(label="Аўдыя (24 кГц)", type="numpy", format="wav", autoplay=False)
+                audio_out = gr.Audio(label="Аўдыя (24 кГц)", type="numpy", format="wav", autoplay=True)
                 status_out = gr.Markdown("")
                 with gr.Accordion("Фанемы (IPA)", open=False):
                     ipa_out = gr.Textbox(show_label=False, lines=3, interactive=False, buttons=["copy"])
 
-                gr.Examples(
-                    examples=EXAMPLES,
-                    inputs=[text_in, voice_in, kind_in],
-                    label="Прыклады",
+                known = {name for _, name in first_styles}
+                examples = gr.Examples(
+                    examples=[row for row in EXAMPLES if row[1] in first_voices and row[3] in known],
+                    inputs=[text_in, voice_in, kind_in, style_in],
+                    label="Прыклады: націсніце радок, потым «Агучыць»",
+                    examples_per_page=len(EXAMPLES),
                 )
+                examples.load_input_event.then(engine_for_example, inputs=[backend_in, voice_in], outputs=backend_in)
 
                 inputs = [text_in, backend_in, voice_in, speed_in, pitch_shift_in, pitch_range_in,
-                          auto_focus_in, focus_strength_in, kind_in]
+                          auto_focus_in, focus_strength_in, kind_in, style_in, style_strength_in]
                 outputs = [audio_out, status_out, ipa_out]
+                backend_in.change(switch_backend, inputs=[backend_in, voice_in, style_in],
+                                  outputs=[voice_in, style_in, style_row])
                 btn.click(synthesize_ui, inputs=inputs, outputs=outputs)
                 text_in.submit(synthesize_ui, inputs=inputs, outputs=outputs)
 
@@ -441,11 +543,12 @@ def build_demo() -> gr.Blocks:
 
 
 if __name__ == "__main__":
-    if ONNX_PATH.exists() and META_PATH.exists():
-        load_onnx()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=7860)
+    args = parser.parse_args()
     build_demo().launch(
         server_name="127.0.0.1",
-        server_port=7860,
+        server_port=args.port,
         theme=gr.themes.Soft(),
         inbrowser=False,
     )
